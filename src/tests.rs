@@ -40,6 +40,9 @@ fn make_args() -> Args {
         cafile: None,
         tls12: false,
         tls13: false,
+        http1_1: false,
+        http2: false,
+        http3: false,
         force_tty_write: false,
         newer: false,
         no_if_modified_since: false,
@@ -2578,6 +2581,14 @@ fn run_in_memory_tls_handshake(
     server_config: Arc<rustls::ServerConfig>,
     server_name: &'static str,
 ) -> std::result::Result<(), rustls::Error> {
+    run_in_memory_tls_handshake_alpn(client_config, server_config, server_name).map(|_| ())
+}
+
+fn run_in_memory_tls_handshake_alpn(
+    client_config: Arc<ClientConfig>,
+    server_config: Arc<rustls::ServerConfig>,
+    server_name: &'static str,
+) -> std::result::Result<Option<Vec<u8>>, rustls::Error> {
     let sni = rustls::pki_types::ServerName::try_from(server_name).unwrap();
     let mut client = rustls::ClientConnection::new(client_config, sni)?;
     let mut server = rustls::ServerConnection::new(server_config)?;
@@ -2601,7 +2612,7 @@ fn run_in_memory_tls_handshake(
             client.process_new_packets()?;
         }
     }
-    Ok(())
+    Ok(client.alpn_protocol().map(<[u8]>::to_vec))
 }
 
 #[test]
@@ -2879,4 +2890,149 @@ fn test_tls_version_with_default_verifier() {
     args.tls12 = false;
     args.tls13 = true;
     build_tls_config(&args).expect("default verifier should build with --tls13");
+}
+
+#[test]
+fn test_http_version_cli_parsing() {
+    let default_args =
+        Args::try_parse_from(["rget", "https://server-a.test/file.bin"]).expect("default parse");
+    assert!(!default_args.http1_1);
+    assert!(!default_args.http2);
+    assert!(!default_args.http3);
+
+    let h1 = Args::try_parse_from(["rget", "--http1.1", "https://server-a.test/file.bin"])
+        .expect("--http1.1 should parse");
+    assert!(h1.http1_1);
+
+    let h2 = Args::try_parse_from(["rget", "--http2", "https://server-a.test/file.bin"])
+        .expect("--http2 should parse");
+    assert!(h2.http2);
+
+    let h3 = Args::try_parse_from(["rget", "--http3", "https://server-a.test/file.bin"])
+        .expect("--http3 should parse");
+    assert!(h3.http3);
+
+    Args::try_parse_from(["rget", "--http1.1", "--http2", "https://server-a.test/file.bin"])
+        .expect_err("--http1.1 and --http2 must conflict");
+    Args::try_parse_from(["rget", "--http1.1", "--http3", "https://server-a.test/file.bin"])
+        .expect_err("--http1.1 and --http3 must conflict");
+    Args::try_parse_from(["rget", "--http2", "--http3", "https://server-a.test/file.bin"])
+        .expect_err("--http2 and --http3 must conflict");
+    Args::try_parse_from(["rget", "--http3", "--tls12", "https://server-a.test/file.bin"])
+        .expect_err("--http3 and --tls12 must conflict");
+}
+
+#[tokio::test]
+async fn test_http_version_alpn_and_client_build() {
+    ensure_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_a_path = dir.path().join("ca_a.pem");
+    std::fs::write(&ca_a_path, TEST_CA_A_PEM).unwrap();
+
+    let make_alpn_server = |alpn: Vec<Vec<u8>>| {
+        let base = make_test_server_config_with_versions(
+            TEST_SRV_A_CERT_PEM,
+            TEST_SRV_A_KEY_PEM,
+            None,
+            Some(&[&rustls::version::TLS13]),
+        );
+        let mut cfg = (*base).clone();
+        cfg.alpn_protocols = alpn;
+        Arc::new(cfg)
+    };
+
+    let srv_h2_h1 = make_alpn_server(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    let srv_h1_only = make_alpn_server(vec![b"http/1.1".to_vec()]);
+    let srv_h3 = make_alpn_server(vec![b"h3".to_vec()]);
+
+    let mut args = make_args();
+    args.cafile = Some(ca_a_path.to_str().unwrap().to_string());
+
+    // Default negotiates h2 with http/1.1 fallback
+    let default_cfg = build_tls_config(&args).unwrap().expect("TLS config expected");
+    assert_eq!(default_cfg.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+    build_client(&args, None, &Some(default_cfg.clone())).expect("default client should build");
+    let default_arc = Arc::new(default_cfg);
+    assert_eq!(
+        run_in_memory_tls_handshake_alpn(default_arc.clone(), srv_h2_h1.clone(), "server-a.test")
+            .unwrap()
+            .as_deref(),
+        Some(b"h2".as_slice())
+    );
+    assert_eq!(
+        run_in_memory_tls_handshake_alpn(default_arc, srv_h1_only.clone(), "server-a.test")
+            .unwrap()
+            .as_deref(),
+        Some(b"http/1.1".as_slice())
+    );
+
+    // --http1.1 advertises only http/1.1
+    args.http1_1 = true;
+    let h1_cfg = build_tls_config(&args).unwrap().expect("TLS config expected");
+    assert_eq!(h1_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    build_client(&args, None, &Some(h1_cfg.clone())).expect("--http1.1 client should build");
+    assert_eq!(
+        run_in_memory_tls_handshake_alpn(Arc::new(h1_cfg), srv_h2_h1.clone(), "server-a.test")
+            .unwrap()
+            .as_deref(),
+        Some(b"http/1.1".as_slice())
+    );
+
+    // --http2 advertises only h2
+    args.http1_1 = false;
+    args.http2 = true;
+    let h2_cfg = build_tls_config(&args).unwrap().expect("TLS config expected");
+    assert_eq!(h2_cfg.alpn_protocols, vec![b"h2".to_vec()]);
+    build_client(&args, None, &Some(h2_cfg.clone())).expect("--http2 client should build");
+    let h2_arc = Arc::new(h2_cfg);
+    assert_eq!(
+        run_in_memory_tls_handshake_alpn(h2_arc.clone(), srv_h2_h1, "server-a.test")
+            .unwrap()
+            .as_deref(),
+        Some(b"h2".as_slice())
+    );
+    run_in_memory_tls_handshake_alpn(h2_arc, srv_h1_only, "server-a.test")
+        .expect_err("--http2 must reject http/1.1-only server");
+
+    // --http3 advertises only h3 and requires TLS 1.3
+    args.http2 = false;
+    args.http3 = true;
+    let h3_cfg = build_tls_config(&args).unwrap().expect("TLS config expected");
+    assert_eq!(h3_cfg.alpn_protocols, vec![b"h3".to_vec()]);
+    build_client(&args, None, &Some(h3_cfg.clone())).expect("--http3 client should build");
+    assert_eq!(
+        run_in_memory_tls_handshake_alpn(Arc::new(h3_cfg.clone()), srv_h3, "server-a.test")
+            .unwrap()
+            .as_deref(),
+        Some(b"h3".as_slice())
+    );
+
+    // --http3 enforces TLS 1.3 even without --tls13
+    let srv_tls12 = make_test_server_config_with_versions(
+        TEST_SRV_A_CERT_PEM,
+        TEST_SRV_A_KEY_PEM,
+        None,
+        Some(&[&rustls::version::TLS12]),
+    );
+    run_in_memory_tls_handshake(Arc::new(h3_cfg), srv_tls12, "server-a.test")
+        .expect_err("--http3 TLS config must reject TLS 1.2-only server");
+
+    // Programmatic conflicts return errors
+    args.tls12 = true;
+    build_tls_config(&args).expect_err("--http3 with --tls12 must fail");
+    args.tls12 = false;
+    args.http2 = true;
+    build_tls_config(&args).expect_err("multiple HTTP version flags must fail");
+    args.http2 = false;
+
+    // --insecure mode builds cleanly for all HTTP versions
+    args.insecure = true;
+    for (h1, h2, h3) in
+        [(false, false, false), (true, false, false), (false, true, false), (false, false, true)]
+    {
+        args.http1_1 = h1;
+        args.http2 = h2;
+        args.http3 = h3;
+        build_client(&args, None, &None).expect("--insecure client should build");
+    }
 }

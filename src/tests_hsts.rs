@@ -53,6 +53,9 @@ fn make_test_args() -> Args {
         cafile: None,
         tls12: false,
         tls13: false,
+        http1_1: false,
+        http2: false,
+        http3: false,
         force_tty_write: false,
     }
 }

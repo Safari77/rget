@@ -9,7 +9,7 @@ authors = ["Sami Farin"]
 license = "GPL-3.0-only"
 
 [dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "hickory-dns"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "hickory-dns", "http2", "http3"] }
 # match reqwest
 rustls-platform-verifier = "0.7"
 rustls = { version = "0.23", features = ["std", "aws-lc-rs", "logging"] }

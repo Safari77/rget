@@ -19,6 +19,7 @@
 //! - Mutual TLS (mTLS) support via --cert and --key
 //! - Custom CA certificate bundle support via --cafile
 //! - TLS protocol version selection via --tls12 and --tls13
+//! - HTTP/1.1, HTTP/2, and HTTP/3 support (--http1.1, --http2, --http3)
 //! - HSTS Persistence to enforce HTTPS for known hosts
 //! - End-of-stream Content-Length verification (truncated download detection)
 //! - Hash verification (--json-verify-hash) always writes via temp file + atomic rename
@@ -886,6 +887,30 @@ struct Args {
     #[arg(long = "tls13", conflicts_with = "tls12", help = "Use only TLS 1.3 when connecting")]
     tls13: bool,
 
+    /// Use only HTTP/1.1
+    #[arg(
+        long = "http1.1",
+        conflicts_with_all = ["http2", "http3"],
+        help = "Use only HTTP/1.1"
+    )]
+    http1_1: bool,
+
+    /// Use only HTTP/2 (via ALPN over HTTPS or prior knowledge over HTTP)
+    #[arg(
+        long = "http2",
+        conflicts_with_all = ["http1_1", "http3"],
+        help = "Use only HTTP/2"
+    )]
+    http2: bool,
+
+    /// Use only HTTP/3 over QUIC (requires HTTPS and TLS 1.3)
+    #[arg(
+        long = "http3",
+        conflicts_with_all = ["http1_1", "http2", "tls12"],
+        help = "Use only HTTP/3 over QUIC (requires HTTPS and TLS 1.3)"
+    )]
+    http3: bool,
+
     /// Force writing to terminal even for binary or unknown content types
     #[arg(
         long = "force-tty-write",
@@ -1327,12 +1352,36 @@ fn load_ca_root_store(path: &str, quiet: bool, debug: bool) -> Result<rustls::Ro
     Ok(root_store)
 }
 
+fn validate_http_version_args(args: &Args) -> Result<()> {
+    let selected = u8::from(args.http1_1) + u8::from(args.http2) + u8::from(args.http3);
+    if selected > 1 {
+        bail!("--http1.1, --http2, and --http3 cannot be used together");
+    }
+    if args.http3 && args.tls12 {
+        bail!("--http3 requires TLS 1.3 and cannot be used with --tls12");
+    }
+    Ok(())
+}
+
+fn apply_http_version(request: reqwest::RequestBuilder, args: &Args) -> reqwest::RequestBuilder {
+    if args.http3 {
+        request.version(reqwest::Version::HTTP_3)
+    } else if args.http1_1 {
+        request.version(reqwest::Version::HTTP_11)
+    } else if args.http2 {
+        request.version(reqwest::Version::HTTP_2)
+    } else {
+        request
+    }
+}
+
 /// Build the TLS `ClientConfig` once per invocation.
 /// Returns None in --insecure mode (no rustls config needed).
 fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
     if args.tls12 && args.tls13 {
         bail!("--tls12 and --tls13 cannot be used together");
     }
+    validate_http_version_args(args)?;
 
     if args.debug && (args.tls12 || args.tls13) {
         let ver = if args.tls12 { "TLS 1.2" } else { "TLS 1.3" };
@@ -1353,7 +1402,8 @@ fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
         let builder = ClientConfig::builder_with_provider(Arc::clone(&provider));
         let builder = if args.tls12 {
             builder.with_protocol_versions(&[&rustls::version::TLS12])
-        } else if args.tls13 {
+        } else if args.tls13 || args.http3 {
+            // HTTP/3 over QUIC mandates TLS 1.3.
             builder.with_protocol_versions(&[&rustls::version::TLS13])
         } else {
             builder.with_safe_default_protocol_versions()
@@ -1398,7 +1448,7 @@ fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
         }
     };
 
-    let client_config = if let (Some(cert_path), Some(key_path)) = (&args.cert, &args.key) {
+    let mut client_config = if let (Some(cert_path), Some(key_path)) = (&args.cert, &args.key) {
         if args.debug {
             let verifier = if args.cafile.is_some() { "cafile" } else { "platform-verifier" };
             eprintln!("[DEBUG] Loading client certificate ({verifier}): {cert_path}");
@@ -1409,6 +1459,16 @@ fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
         tls_builder.with_client_auth_cert(certs, key).context("Failed to configure client auth")?
     } else {
         tls_builder.with_no_client_auth()
+    };
+
+    client_config.alpn_protocols = if args.http3 {
+        vec![b"h3".to_vec()]
+    } else if args.http2 {
+        vec![b"h2".to_vec()]
+    } else if args.http1_1 {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     };
 
     Ok(Some(client_config))
@@ -1449,6 +1509,8 @@ fn build_client(
     resolve_addrs: Option<(&str, &[SocketAddr])>,
     tls_config: &Option<ClientConfig>,
 ) -> Result<Client> {
+    validate_http_version_args(args)?;
+
     let mut builder = Client::builder()
         .use_rustls_tls()
         .hickory_dns(true)
@@ -1463,6 +1525,14 @@ fn build_client(
         .no_gzip()
         .no_brotli()
         .no_deflate();
+
+    if args.http1_1 {
+        builder = builder.http1_only();
+    } else if args.http2 {
+        builder = builder.http2_prior_knowledge();
+    } else if args.http3 {
+        builder = builder.http3_prior_knowledge();
+    }
 
     if args.doh {
         let _ = get_doh_resolver(args);
@@ -1542,9 +1612,13 @@ fn build_client(
         builder = builder.resolve_to_addrs(host, addrs);
     }
 
-    builder
-        .build()
-        .map_err(|e| PermanentError::ClientBuilderError(format!("TLS/Builder error: {e}")).into())
+    builder.build().map_err(|e| {
+        PermanentError::ClientBuilderError(format!(
+            "TLS/Builder error: {:#}",
+            anyhow::Error::from(e)
+        ))
+        .into()
+    })
 }
 
 /// Header names that carry credentials. The same set curl strips on a
@@ -1697,6 +1771,12 @@ async fn resolve_final_url_and_client(
         }
 
         validate_url(&current_url, args.insecure)?;
+        if args.http3 && current_url.scheme() != "https" {
+            return Err(PermanentError::InvalidArguments(
+                "--http3 requires an https:// URL".to_string(),
+            )
+            .into());
+        }
 
         rl_tracker.wait_before_request(&current_url, &Method::HEAD, args).await;
 
@@ -1705,6 +1785,12 @@ async fn resolve_final_url_and_client(
         }
 
         let client = if is_env_proxy_configured(&current_url, args) {
+            if args.http3 {
+                return Err(PermanentError::InvalidArguments(
+                    "--http3 cannot be used with an HTTP proxy".to_string(),
+                )
+                .into());
+            }
             if args.no_private_ips || args.ipv4_only || args.ipv6_only {
                 let mut flags: Vec<&str> = Vec::new();
                 if args.no_private_ips {
@@ -1755,7 +1841,7 @@ async fn resolve_final_url_and_client(
 
         let same_host = cred_scope.is_some_and(|scope| scope.allows(&current_url));
 
-        let mut request = client.head(current_url.clone());
+        let mut request = apply_http_version(client.head(current_url.clone()), args);
         if let Some(ref u) = args.user {
             if same_host {
                 request = request.basic_auth(u, args.password.as_deref());
@@ -1789,7 +1875,10 @@ async fn resolve_final_url_and_client(
                 );
             }
             rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
-            let mut get_request = client.get(current_url.clone()).header(RANGE, "bytes=0-0");
+            let mut get_request = apply_http_version(
+                client.get(current_url.clone()).header(RANGE, "bytes=0-0"),
+                args,
+            );
             if let Some(ref u) = args.user
                 && same_host
             {
@@ -4459,7 +4548,7 @@ async fn fetch_json_body(
     } else {
         rl_tracker.wait_before_request(url, &Method::GET, args).await;
 
-        let mut request = client.get(url.clone());
+        let mut request = apply_http_version(client.get(url.clone()), args);
         if send_auth && let Some(ref u) = args.user {
             request = request.basic_auth(u, args.password.as_deref());
         }
@@ -5176,7 +5265,7 @@ async fn download_file(
             prefetched_get = None;
             rl_tracker.wait_before_request(url, &Method::GET, args).await;
 
-            let mut request = client.get(url.clone());
+            let mut request = apply_http_version(client.get(url.clone()), args);
             if range_sent {
                 request = request.header(RANGE, format!("bytes={start_byte}-"));
             }
