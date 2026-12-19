@@ -24,6 +24,8 @@ fn make_args() -> Args {
         no_private_ips: false,
         retries: 1,
         min_speed: None,
+        max_concurrent: 1,
+        max_concurrent_per_domain: 1,
         timeout: 30,
         keep_temp: false,
         debug: false,
@@ -3618,6 +3620,7 @@ async fn test_etag_mid_download_if_none_match_and_restart() {
         &mut expected_etag,
         &mut used,
         None,
+        None,
         &mut dir_cache,
         &mut pinned,
         &mut dest_touched,
@@ -3665,6 +3668,7 @@ async fn test_etag_mid_download_if_none_match_and_restart() {
         resolved.etag.as_deref(),
         &mut expected_etag,
         &mut used,
+        None,
         None,
         &mut dir_cache,
         &mut pinned,
@@ -3800,4 +3804,205 @@ async fn test_slow_drip_detection_and_pass() {
     assert_eq!(out.len(), 120);
 
     server.abort();
+}
+
+#[test]
+fn test_concurrency_cli_parsing_and_domain_key() {
+    let default_args =
+        Args::try_parse_from(["rget", "https://example.com/a"]).expect("default parse");
+    assert_eq!(default_args.max_concurrent, 1);
+    assert_eq!(default_args.max_concurrent_per_domain, 1);
+
+    let custom = Args::try_parse_from([
+        "rget",
+        "--max-concurrent",
+        "4",
+        "--max-concurrent-per-domain",
+        "2",
+        "https://example.com/a",
+    ])
+    .expect("concurrency flags should parse");
+    assert_eq!(custom.max_concurrent, 4);
+    assert_eq!(custom.max_concurrent_per_domain, 2);
+
+    Args::try_parse_from(["rget", "--max-concurrent", "0", "https://example.com/a"])
+        .expect_err("--max-concurrent 0 must be rejected");
+    Args::try_parse_from(["rget", "--max-concurrent-per-domain", "0", "https://example.com/a"])
+        .expect_err("--max-concurrent-per-domain 0 must be rejected");
+
+    // Scheme and port must be ignored when computing per-domain key
+    assert_eq!(domain_key(&Url::parse("http://Example.COM:8080/a").unwrap()), "example.com");
+    assert_eq!(domain_key(&Url::parse("https://example.com:8443/b").unwrap()), "example.com");
+    assert_eq!(domain_key(&Url::parse("https://example.com./c").unwrap()), "example.com");
+    assert_eq!(domain_key(&Url::parse("http://[::1]:8000/a").unwrap()), "::1");
+    assert_eq!(domain_key(&Url::parse("https://[::1]:8443/b").unwrap()), "::1");
+}
+
+#[tokio::test]
+async fn test_concurrency_limiter_per_domain_no_starvation() {
+    use tokio::sync::Notify;
+
+    let limiter = Arc::new(ConcurrencyLimiter::new(2, 1));
+    let a1_acquired = Arc::new(Notify::new());
+    let b1_acquired = Arc::new(Notify::new());
+    let a2_acquired = Arc::new(Notify::new());
+    let release_a1 = Arc::new(Notify::new());
+    let release_b1 = Arc::new(Notify::new());
+
+    // Task A1 on http://a.test:80
+    let l = Arc::clone(&limiter);
+    let a1_ack = Arc::clone(&a1_acquired);
+    let rel_a1 = Arc::clone(&release_a1);
+    let t_a1 = tokio::spawn(async move {
+        let _p = l.acquire(&Url::parse("http://a.test:80/1").unwrap()).await;
+        a1_ack.notify_one();
+        rel_a1.notified().await;
+    });
+    a1_acquired.notified().await;
+
+    // Task A2 on https://a.test:443 shares domain "a.test" (ignoring scheme and port)
+    let l = Arc::clone(&limiter);
+    let a2_ack = Arc::clone(&a2_acquired);
+    let t_a2 = tokio::spawn(async move {
+        let _p = l.acquire(&Url::parse("https://a.test:443/2").unwrap()).await;
+        a2_ack.notify_one();
+    });
+
+    // Task B1 on http://b.test:9000 must NOT be starved by A2 waiting on domain "a.test"
+    let l = Arc::clone(&limiter);
+    let b1_ack = Arc::clone(&b1_acquired);
+    let rel_b1 = Arc::clone(&release_b1);
+    let t_b1 = tokio::spawn(async move {
+        let _p = l.acquire(&Url::parse("http://b.test:9000/1").unwrap()).await;
+        b1_ack.notify_one();
+        rel_b1.notified().await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), b1_acquired.notified())
+        .await
+        .expect("b.test must acquire global slot while a.test/2 waits on its domain limit");
+
+    // A2 must still be blocked until A1 releases its permit
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), a2_acquired.notified()).await.is_err(),
+        "second request to same domain across scheme/port must wait"
+    );
+
+    release_a1.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), a2_acquired.notified())
+        .await
+        .expect("a.test/2 must proceed once a.test/1 finishes");
+    release_b1.notify_one();
+
+    t_a1.await.unwrap();
+    t_a2.await.unwrap();
+    t_b1.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_parallel_downloads_per_domain_limit_ignores_ports() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+
+    let spawn_server = |active: Arc<AtomicUsize>, max_active: Arc<AtomicUsize>| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let method = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().next())
+                        .unwrap_or("GET");
+                    let path =
+                        req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                    let body = format!("payload-{path}");
+                    if method == "GET" {
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(cur, Ordering::SeqCst);
+                        sleep(Duration::from_millis(80)).await;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        (port, handle)
+    };
+
+    let (port1, h1) = spawn_server(Arc::clone(&active), Arc::clone(&max_active)).await;
+    let (port2, h2) = spawn_server(Arc::clone(&active), Arc::clone(&max_active)).await;
+
+    // 1. max_concurrent=2, max_concurrent_per_domain=1: both URLs share 127.0.0.1 on different ports
+    let dir1 = tempfile::tempdir().unwrap();
+    let mut args = make_args();
+    args.insecure = true;
+    args.no_proxy = true;
+    args.disable_hsts = true;
+    args.max_concurrent = 2;
+    args.max_concurrent_per_domain = 1;
+    args.output_dir = Some(dir1.path().to_str().unwrap().to_string());
+    args.urls = vec![
+        format!("http://127.0.0.1:{port1}/file1.txt"),
+        format!("http://127.0.0.1:{port2}/file2.txt"),
+    ];
+    let mut hsts = HstsMap::new();
+    run_with_args(args.clone(), &mut hsts)
+        .await
+        .expect("parallel run (cap 1/domain) should succeed");
+    assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(dir1.path().join("file1.txt")).unwrap(),
+        "payload-/file1.txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir1.path().join("file2.txt")).unwrap(),
+        "payload-/file2.txt"
+    );
+
+    // 2. max_concurrent=2, max_concurrent_per_domain=2: both URLs download concurrently
+    max_active.store(0, Ordering::SeqCst);
+    let dir2 = tempfile::tempdir().unwrap();
+    args.max_concurrent_per_domain = 2;
+    args.output_dir = Some(dir2.path().to_str().unwrap().to_string());
+    run_with_args(args, &mut hsts).await.expect("parallel run (cap 2/domain) should succeed");
+    assert_eq!(max_active.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("file1.txt")).unwrap(),
+        "payload-/file1.txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("file2.txt")).unwrap(),
+        "payload-/file2.txt"
+    );
+
+    h1.abort();
+    h2.abort();
 }

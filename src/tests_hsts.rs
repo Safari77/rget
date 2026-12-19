@@ -24,6 +24,8 @@ fn make_test_args() -> Args {
         no_private_ips: false,
         retries: 1,
         min_speed: None,
+        max_concurrent: 1,
+        max_concurrent_per_domain: 1,
         timeout: 30,
         keep_temp: false,
         debug: false,

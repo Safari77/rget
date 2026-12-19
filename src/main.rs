@@ -23,6 +23,7 @@
 //! - .netrc credential lookup via --netrc and --netrc-file
 //! - In-memory ETag / If-None-Match / If-Range validation for mid-download changes
 //! - Slow-drip transfer detection via configurable --min-speed (BYTES/WINDOW)
+//! - Parallel downloads with --max-concurrent and --max-concurrent-per-domain
 //! - HSTS Persistence to enforce HTTPS for known hosts
 //! - End-of-stream Content-Length verification (truncated download detection)
 //! - Hash verification (--json-verify-hash) always writes via temp file + atomic rename
@@ -257,7 +258,8 @@ static KEEP_TEMP_ON_CANCEL: AtomicBool = AtomicBool::new(false);
 /// pinned parent directory handle plus the temp file's path. The signal handler
 /// unlinks through the handle (unlinkat) rather than the ambient path, so a
 /// swapped directory component cannot redirect the unlink.
-static CURRENT_TEMP_PATH: std::sync::Mutex<Option<(Dir, PathBuf)>> = std::sync::Mutex::new(None);
+static CURRENT_TEMP_PATHS: LazyLock<std::sync::Mutex<HashMap<PathBuf, Dir>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 // A cache to keep directory handles permanently open during the run
 type DirCache = std::collections::HashMap<PathBuf, Dir>;
@@ -276,23 +278,31 @@ struct ResolvedTarget {
     prefetched_get: Option<Response>,
 }
 
-/// RAII guard that registers `(Dir, PathBuf)` in `CURRENT_TEMP_PATH` for the
+/// RAII guard that registers `(temp_path, Dir)` in `CURRENT_TEMP_PATHS` for the
 /// signal handler and guarantees it is cleared on all return paths (including `?`
 /// errors and panics).
-struct TempPathGuard;
+struct TempPathGuard {
+    key: Option<PathBuf>,
+}
 
 impl TempPathGuard {
     fn arm(pinned_dir: Option<Dir>, temp_path: &Path) -> Self {
-        let mut guard = CURRENT_TEMP_PATH.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = pinned_dir.map(|d| (d, temp_path.to_path_buf()));
-        Self
+        let key = pinned_dir.map(|d| {
+            let path = temp_path.to_path_buf();
+            let mut guard = CURRENT_TEMP_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(path.clone(), d);
+            path
+        });
+        Self { key }
     }
 }
 
 impl Drop for TempPathGuard {
     fn drop(&mut self) {
-        let mut guard = CURRENT_TEMP_PATH.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        if let Some(ref key) = self.key {
+            let mut guard = CURRENT_TEMP_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(key);
+        }
     }
 }
 
@@ -981,6 +991,24 @@ struct Args {
         help = "Abort slow-drip transfers below BYTES per WINDOW (e.g. '100 KiB/42s')"
     )]
     min_speed: Option<SlowDripRule>,
+
+    /// Maximum number of concurrent downloads (default: 1)
+    #[arg(
+        long = "max-concurrent",
+        default_value_t = 1,
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(1..).map(|v| v as usize),
+        help = "Maximum number of concurrent downloads (default: 1, must be >= 1)"
+    )]
+    max_concurrent: usize,
+
+    /// Maximum number of concurrent connections per domain, ignoring http/https and port (default: 1)
+    #[arg(
+        long = "max-concurrent-per-domain",
+        default_value_t = 1,
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(1..).map(|v| v as usize),
+        help = "Maximum concurrent downloads per domain, ignoring http/https and port (default: 1)"
+    )]
+    max_concurrent_per_domain: usize,
 
     /// Identify as agent-string to the HTTP server
     #[arg(short = 'U', long = "user-agent", help = "Identify as agent-string to the HTTP server")]
@@ -2420,6 +2448,275 @@ async fn resolve_final_url_and_client(
     }
 }
 
+/// Extract the normalized domain key for per-domain concurrency limiting,
+/// ignoring URL scheme (`http`/`https`) and port.
+fn domain_key(url: &Url) -> String {
+    url.host_str().map(normalize_host).unwrap_or_default()
+}
+
+struct ConcurrencyPermit {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    _domain: tokio::sync::OwnedSemaphorePermit,
+}
+
+struct ConcurrencyLimiter {
+    global: Arc<tokio::sync::Semaphore>,
+    per_domain_limit: usize,
+    per_domain: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+}
+
+impl ConcurrencyLimiter {
+    fn new(max_concurrent: usize, max_concurrent_per_domain: usize) -> Self {
+        Self {
+            global: Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1))),
+            per_domain_limit: max_concurrent_per_domain.max(1),
+            per_domain: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn acquire(&self, url: &Url) -> ConcurrencyPermit {
+        let domain = domain_key(url);
+        let domain_sem =
+            {
+                let mut map = self.per_domain.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::clone(map.entry(domain).or_insert_with(|| {
+                    Arc::new(tokio::sync::Semaphore::new(self.per_domain_limit))
+                }))
+            };
+        // Acquire per-domain FIRST so a saturated domain never holds a global slot
+        // and starves downloads targeting other domains.
+        let domain_permit =
+            domain_sem.acquire_owned().await.expect("per-domain semaphore is never closed");
+        let global_permit = Arc::clone(&self.global)
+            .acquire_owned()
+            .await
+            .expect("global semaphore is never closed");
+        ConcurrencyPermit { _global: global_permit, _domain: domain_permit }
+    }
+}
+
+struct DownloadJob {
+    url: Url,
+    args: Args,
+    expected_size_override: Option<u64>,
+    expected_sha256: Option<String>,
+    cred_scope: Option<CredentialScope>,
+}
+
+async fn download_one_with_retries(
+    url: &Url,
+    base_args: &Args,
+    expected_size_override: Option<u64>,
+    expected_sha256: Option<&str>,
+    client_cache: &mut HashMap<String, Client>,
+    hsts_db: &mut HstsMap,
+    used_filenames: &mut HashMap<PathBuf, u32>,
+    shared_used_filenames: Option<&std::sync::Mutex<HashMap<PathBuf, u32>>>,
+    dir_cache: &mut DirCache,
+    tls_config: &Option<ClientConfig>,
+    cred_scope: Option<&CredentialScope>,
+    netrc: Option<&netrc::Netrc>,
+    rl_tracker: &mut RateLimitTracker,
+) -> Result<()> {
+    let max_retries = if base_args.retries == 0 { u64::MAX } else { base_args.retries };
+    let mut attempt: u64 = 0;
+    let mut resolved_output: Option<PinnedOutput> = None;
+    let mut dest_touched = false;
+    let mut expected_etag: Option<String> = None;
+
+    loop {
+        let mut current_args = base_args.clone();
+        if attempt > 0 && dest_touched {
+            current_args.resume = true;
+        }
+        let known_etag = if attempt > 0 && dest_touched { expected_etag.clone() } else { None };
+        let mut attempt_used_filenames = used_filenames.clone();
+
+        let result = async {
+            let resolved = resolve_final_url_and_client(
+                url.clone(),
+                &current_args,
+                client_cache,
+                hsts_db,
+                tls_config,
+                cred_scope,
+                netrc,
+                known_etag.as_deref(),
+                rl_tracker,
+            )
+            .await?;
+
+            if current_args.verbose && resolved.final_url != *url {
+                eprintln!("Final URL: {}", resolved.final_url);
+            }
+
+            let effective_content_length = resolved.content_length.or(expected_size_override);
+
+            if let (Some(max), Some(size)) = (current_args.max_size, effective_content_length)
+                && size > max
+            {
+                return Err(PermanentError::FileSizeExceedsLimit {
+                    size,
+                    max,
+                    url: resolved.final_url.to_string(),
+                }
+                .into());
+            }
+            download_file(
+                &resolved.client,
+                &resolved.final_url,
+                resolved.prefetched_get,
+                &current_args,
+                effective_content_length,
+                resolved.content_disposition.as_deref(),
+                resolved.last_modified.as_deref(),
+                resolved.etag.as_deref(),
+                &mut expected_etag,
+                &mut attempt_used_filenames,
+                shared_used_filenames,
+                expected_sha256,
+                dir_cache,
+                &mut resolved_output,
+                &mut dest_touched,
+                resolved.same_host,
+                netrc,
+                rl_tracker,
+            )
+            .await
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                *used_filenames = attempt_used_filenames;
+                return Ok(());
+            },
+            Err(e) => {
+                if is_permanent_error(&e) || attempt >= max_retries {
+                    return Err(e);
+                }
+                client_cache.clear();
+                eprintln!(
+                    "Error: {}. Retrying (attempt {}/{})...",
+                    e,
+                    attempt + 1,
+                    if current_args.retries == 0 {
+                        "\u{221e}".to_string()
+                    } else {
+                        current_args.retries.to_string()
+                    }
+                );
+                attempt += 1;
+                if extract_ratelimit_wait(&e).is_none() {
+                    let delay = 1u64 << attempt.clamp(0, 6);
+                    sleep(Duration::from_secs(delay)).await;
+                }
+            },
+        }
+    }
+}
+
+/// Execute multiple downloads concurrently respecting `--max-concurrent` and
+/// `--max-concurrent-per-domain` (ignoring scheme and port). Returns the number
+/// of failed jobs.
+async fn run_batch_parallel(
+    jobs: Vec<DownloadJob>,
+    max_concurrent: usize,
+    max_concurrent_per_domain: usize,
+    client_cache: &mut HashMap<String, Client>,
+    hsts_db: &mut HstsMap,
+    used_filenames: &mut HashMap<PathBuf, u32>,
+    tls_config: &Arc<Option<ClientConfig>>,
+    netrc: Option<&Arc<netrc::Netrc>>,
+) -> usize {
+    let limiter = Arc::new(ConcurrencyLimiter::new(max_concurrent, max_concurrent_per_domain));
+    let shared_clients = Arc::new(std::sync::Mutex::new(client_cache.clone()));
+    let shared_hsts = Arc::new(std::sync::Mutex::new(hsts_db.clone()));
+    let shared_used = Arc::new(std::sync::Mutex::new(used_filenames.clone()));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for job in jobs {
+        let limiter = Arc::clone(&limiter);
+        let shared_clients = Arc::clone(&shared_clients);
+        let shared_hsts = Arc::clone(&shared_hsts);
+        let shared_used = Arc::clone(&shared_used);
+        let tls_config = Arc::clone(tls_config);
+        let netrc = netrc.map(Arc::clone);
+
+        join_set.spawn(async move {
+            let _permit = limiter.acquire(&job.url).await;
+            if !job.args.quiet {
+                eprintln!("Starting download: {}", job.url);
+            }
+
+            let mut local_clients =
+                shared_clients.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut local_hsts = shared_hsts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut local_used = HashMap::new();
+            let mut local_dir_cache = DirCache::default();
+            let mut local_rl_tracker = RateLimitTracker::new();
+
+            let result = download_one_with_retries(
+                &job.url,
+                &job.args,
+                job.expected_size_override,
+                job.expected_sha256.as_deref(),
+                &mut local_clients,
+                &mut local_hsts,
+                &mut local_used,
+                Some(&shared_used),
+                &mut local_dir_cache,
+                &tls_config,
+                job.cred_scope.as_ref(),
+                netrc.as_deref(),
+                &mut local_rl_tracker,
+            )
+            .await;
+
+            {
+                let mut clients = shared_clients.lock().unwrap_or_else(|e| e.into_inner());
+                for (k, v) in local_clients {
+                    clients.entry(k).or_insert(v);
+                }
+            }
+            {
+                let mut hsts = shared_hsts.lock().unwrap_or_else(|e| e.into_inner());
+                for (k, v) in local_hsts {
+                    hsts.entry(k)
+                        .and_modify(|existing| {
+                            if v.expiry >= existing.expiry {
+                                *existing = v.clone();
+                            }
+                        })
+                        .or_insert(v);
+                }
+            }
+
+            (job.url, result)
+        });
+    }
+
+    let mut failed_count: usize = 0;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((url, Err(e))) => {
+                eprintln!("Failed to download {url}: {e:#}");
+                failed_count += 1;
+            },
+            Ok((_url, Ok(()))) => {},
+            Err(join_err) => {
+                eprintln!("Download task failed: {join_err}");
+                failed_count += 1;
+            },
+        }
+    }
+
+    *client_cache = shared_clients.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    *hsts_db = shared_hsts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    *used_filenames = shared_used.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    failed_count
+}
+
 async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
     let mut all_urls = args.urls.clone();
 
@@ -2553,8 +2850,45 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
         dir_cache.insert(normalize_path_lexically(dir_path), dir_handle);
     }
 
-    let tls_config = build_tls_config(&args)?;
-    let netrc = load_netrc(&args)?;
+    let tls_config = Arc::new(build_tls_config(&args)?);
+    let netrc = load_netrc(&args)?.map(Arc::new);
+
+    if !args.json_parse && args.max_concurrent > 1 && urls.len() > 1 {
+        let mut jobs = Vec::with_capacity(urls.len());
+        for url_str in &urls {
+            match Url::parse(url_str) {
+                Ok(url) => {
+                    let cred_scope = CredentialScope::from_url(&url);
+                    jobs.push(DownloadJob {
+                        url,
+                        args: args.clone(),
+                        expected_size_override: None,
+                        expected_sha256: None,
+                        cred_scope,
+                    });
+                },
+                Err(e) => {
+                    eprintln!("Error parsing URL '{url_str}': {e}");
+                    overall_success = false;
+                },
+            }
+        }
+        let failed = run_batch_parallel(
+            jobs,
+            args.max_concurrent,
+            args.max_concurrent_per_domain,
+            &mut client_cache,
+            hsts_db,
+            &mut used_filenames,
+            &tls_config,
+            netrc.as_ref(),
+        )
+        .await;
+        if failed > 0 {
+            overall_success = false;
+        }
+        return if overall_success { Ok(()) } else { bail!("One or more downloads failed") };
+    }
 
     for url_str in &urls {
         let url = match Url::parse(url_str) {
@@ -2586,7 +2920,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                         hsts_db,
                         &tls_config,
                         cred_scope.as_ref(),
-                        netrc.as_ref(),
+                        netrc.as_deref(),
                         None,
                         &mut rl_tracker,
                     )
@@ -2651,100 +2985,25 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
             continue;
         }
 
-        let mut attempt = 0;
-        let mut resolved_output: Option<PinnedOutput> = None;
-        let mut dest_touched = false;
-        let mut expected_etag: Option<String> = None;
-
-        loop {
-            let mut current_args = args.clone();
-            if attempt > 0 && dest_touched {
-                current_args.resume = true;
-            }
-            let known_etag = if attempt > 0 && dest_touched { expected_etag.clone() } else { None };
-            let mut attempt_used_filenames = used_filenames.clone();
-
-            let result = async {
-                let resolved = resolve_final_url_and_client(
-                    url.clone(),
-                    &current_args,
-                    &mut client_cache,
-                    hsts_db,
-                    &tls_config,
-                    cred_scope.as_ref(),
-                    netrc.as_ref(),
-                    known_etag.as_deref(),
-                    &mut rl_tracker,
-                )
-                .await?;
-
-                if current_args.verbose && resolved.final_url != url {
-                    eprintln!("Final URL: {}", resolved.final_url);
-                }
-
-                if let (Some(max), Some(size)) = (current_args.max_size, resolved.content_length)
-                    && size > max
-                {
-                    return Err(PermanentError::FileSizeExceedsLimit {
-                        size,
-                        max,
-                        url: resolved.final_url.to_string(),
-                    }
-                    .into());
-                }
-                download_file(
-                    &resolved.client,
-                    &resolved.final_url,
-                    resolved.prefetched_get,
-                    &current_args,
-                    resolved.content_length,
-                    resolved.content_disposition.as_deref(),
-                    resolved.last_modified.as_deref(),
-                    resolved.etag.as_deref(),
-                    &mut expected_etag,
-                    &mut attempt_used_filenames,
-                    None,
-                    &mut dir_cache,
-                    &mut resolved_output,
-                    &mut dest_touched,
-                    resolved.same_host,
-                    netrc.as_ref(),
-                    &mut rl_tracker,
-                )
-                .await
-            }
-            .await;
-
-            match result {
-                Ok(()) => {
-                    used_filenames = attempt_used_filenames;
-                    break;
-                },
-                Err(e) => {
-                    if is_permanent_error(&e) || attempt >= max_retries {
-                        eprintln!("Failed to download {url}: {e:#}");
-                        overall_success = false;
-                        break;
-                    }
-                    client_cache.clear();
-                    eprintln!(
-                        "Error: {}. Retrying (attempt {}/{})...",
-                        e,
-                        attempt + 1,
-                        if current_args.retries == 0 {
-                            "\u{221e}".to_string()
-                        } else {
-                            current_args.retries.to_string()
-                        }
-                    );
-                    attempt += 1;
-
-                    if extract_ratelimit_wait(&e).is_none() {
-                        let delay = 1u64 << attempt.clamp(0, 6);
-                        sleep(Duration::from_secs(delay)).await;
-                    }
-                },
-            }
+        if let Err(e) = download_one_with_retries(
+            &url,
+            &args,
+            None,
+            None,
+            &mut client_cache,
+            hsts_db,
+            &mut used_filenames,
+            None,
+            &mut dir_cache,
+            &tls_config,
+            cred_scope.as_ref(),
+            netrc.as_deref(),
+            &mut rl_tracker,
+        )
+        .await
+        {
+            eprintln!("Failed to download {url}: {e:#}");
+            overall_success = false;
         }
         if !args.quiet && urls.len() > 1 {
             eprintln!();
@@ -5027,9 +5286,9 @@ async fn process_json_downloads(
     hsts_db: &mut HstsMap,
     used_filenames: &mut HashMap<PathBuf, u32>,
     dir_cache: &mut DirCache,
-    tls_config: &Option<ClientConfig>,
+    tls_config: &Arc<Option<ClientConfig>>,
     cred_scope: Option<&CredentialScope>,
-    netrc: Option<&netrc::Netrc>,
+    netrc: Option<&Arc<netrc::Netrc>>,
     send_auth: bool,
     rl_tracker: &mut RateLimitTracker,
 ) -> Result<()> {
@@ -5038,9 +5297,16 @@ async fn process_json_downloads(
     if args.verbose {
         eprintln!("Fetching JSON from: {json_url}");
     }
-    let body =
-        fetch_json_body(client, json_url, prefetched_get, args, send_auth, netrc, rl_tracker)
-            .await?;
+    let body = fetch_json_body(
+        client,
+        json_url,
+        prefetched_get,
+        args,
+        send_auth,
+        netrc.map(std::ops::Deref::deref),
+        rl_tracker,
+    )
+    .await?;
 
     if args.debug {
         eprintln!("[DEBUG] JSON response body length: {} bytes", body.len());
@@ -5192,9 +5458,9 @@ async fn process_json_downloads(
         }
     }
 
-    let max_retries = if args.retries == 0 { u64::MAX } else { args.retries };
     let total = entries.len();
     let mut failed_count: usize = 0;
+    let mut jobs: Vec<DownloadJob> = Vec::with_capacity(total);
 
     for entry in &entries {
         let url = match Url::parse(&entry.url) {
@@ -5205,11 +5471,6 @@ async fn process_json_downloads(
                 continue;
             },
         };
-
-        if !args.quiet {
-            eprintln!();
-            eprintln!("Starting download: {url}");
-        }
 
         let mut entry_args = args.clone();
         entry_args.json_parse = false;
@@ -5263,103 +5524,53 @@ async fn process_json_downloads(
             None
         };
 
-        let mut attempt: u64 = 0;
-        let mut resolved_output: Option<PinnedOutput> = None;
-        let mut dest_touched = false;
-        let mut expected_etag: Option<String> = None;
+        jobs.push(DownloadJob {
+            url,
+            args: entry_args,
+            expected_size_override: entry.size,
+            expected_sha256: parsed_sha256,
+            cred_scope: cred_scope.cloned(),
+        });
+    }
 
-        let entry_failed = loop {
-            let mut current_args = entry_args.clone();
-            if attempt > 0 && dest_touched {
-                current_args.resume = true;
+    if args.max_concurrent > 1 && jobs.len() > 1 {
+        failed_count += run_batch_parallel(
+            jobs,
+            args.max_concurrent,
+            args.max_concurrent_per_domain,
+            client_cache,
+            hsts_db,
+            used_filenames,
+            tls_config,
+            netrc,
+        )
+        .await;
+    } else {
+        for job in &jobs {
+            if !args.quiet {
+                eprintln!();
+                eprintln!("Starting download: {}", job.url);
             }
-            let known_etag = if attempt > 0 && dest_touched { expected_etag.clone() } else { None };
-            let mut attempt_used_filenames = used_filenames.clone();
-
-            let result = async {
-                let resolved = resolve_final_url_and_client(
-                    url.clone(),
-                    &current_args,
-                    client_cache,
-                    hsts_db,
-                    tls_config,
-                    cred_scope,
-                    netrc,
-                    known_etag.as_deref(),
-                    rl_tracker,
-                )
-                .await?;
-
-                if current_args.verbose && resolved.final_url != url {
-                    eprintln!("Final URL: {}", resolved.final_url);
-                }
-
-                let effective_content_length = resolved.content_length.or(entry.size);
-
-                if let (Some(max), Some(size)) = (current_args.max_size, effective_content_length)
-                    && size > max
-                {
-                    return Err(PermanentError::FileSizeExceedsLimit {
-                        size,
-                        max,
-                        url: resolved.final_url.to_string(),
-                    }
-                    .into());
-                }
-                download_file(
-                    &resolved.client,
-                    &resolved.final_url,
-                    resolved.prefetched_get,
-                    &current_args,
-                    effective_content_length,
-                    resolved.content_disposition.as_deref(),
-                    resolved.last_modified.as_deref(),
-                    resolved.etag.as_deref(),
-                    &mut expected_etag,
-                    &mut attempt_used_filenames,
-                    parsed_sha256.as_deref(),
-                    dir_cache,
-                    &mut resolved_output,
-                    &mut dest_touched,
-                    resolved.same_host,
-                    netrc,
-                    rl_tracker,
-                )
-                .await
+            if let Err(e) = download_one_with_retries(
+                &job.url,
+                &job.args,
+                job.expected_size_override,
+                job.expected_sha256.as_deref(),
+                client_cache,
+                hsts_db,
+                used_filenames,
+                None,
+                dir_cache,
+                tls_config,
+                job.cred_scope.as_ref(),
+                netrc.map(std::ops::Deref::deref),
+                rl_tracker,
+            )
+            .await
+            {
+                eprintln!("Failed to download {}: {e:#}", job.url);
+                failed_count += 1;
             }
-            .await;
-
-            match result {
-                Ok(()) => {
-                    *used_filenames = attempt_used_filenames;
-                    break false;
-                },
-                Err(e) => {
-                    if is_permanent_error(&e) || attempt >= max_retries {
-                        eprintln!("Failed to download {url}: {e:#}");
-                        break true;
-                    }
-                    client_cache.clear();
-                    eprintln!(
-                        "Error: {}. Retrying (attempt {}/{})...",
-                        e,
-                        attempt + 1,
-                        if current_args.retries == 0 {
-                            "\u{221e}".to_string()
-                        } else {
-                            current_args.retries.to_string()
-                        }
-                    );
-                    attempt += 1;
-                    if extract_ratelimit_wait(&e).is_none() {
-                        let delay = 1u64 << attempt.clamp(0, 6);
-                        sleep(Duration::from_secs(delay)).await;
-                    }
-                },
-            }
-        };
-        if entry_failed {
-            failed_count += 1;
         }
     }
 
@@ -5508,6 +5719,7 @@ async fn download_file(
     head_etag: Option<&str>,
     expected_etag: &mut Option<String>,
     used_filenames: &mut HashMap<PathBuf, u32>,
+    shared_used_filenames: Option<&std::sync::Mutex<HashMap<PathBuf, u32>>>,
     expected_sha256: Option<&str>,
     dir_cache: &mut DirCache,
     resolved_output: &mut Option<PinnedOutput>,
@@ -5570,9 +5782,21 @@ async fn download_file(
             initial_canonical_key = Some(pinned.canonical_key.clone());
         } else {
             let unnumbered_output_path = output_path.clone();
-            prev_used_counter = used_filenames.get(&unnumbered_output_path).copied();
-            let (resolved_path, was_renamed) =
-                resolve_unique_output_path(&output_path, args, used_filenames, dir_cache)?;
+            let (resolved_path, was_renamed, next_counter) = if let Some(shared) =
+                shared_used_filenames
+            {
+                let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+                prev_used_counter = map.get(&unnumbered_output_path).copied();
+                let (rp, wr) = resolve_unique_output_path(&output_path, args, &mut map, dir_cache)?;
+                let nc = *map.get(&unnumbered_output_path).unwrap_or(&1);
+                (rp, wr, nc)
+            } else {
+                prev_used_counter = used_filenames.get(&unnumbered_output_path).copied();
+                let (rp, wr) =
+                    resolve_unique_output_path(&output_path, args, used_filenames, dir_cache)?;
+                let nc = *used_filenames.get(&unnumbered_output_path).unwrap_or(&1);
+                (rp, wr, nc)
+            };
             if was_renamed && !args.quiet {
                 eprintln!(
                     "Filename collision: '{}' -> '{}'",
@@ -5584,7 +5808,6 @@ async fn download_file(
             if let Some(fname) = output_path.file_name().and_then(|s| s.to_str()) {
                 final_filename = fname.to_string();
             }
-            let next_counter = *used_filenames.get(&unnumbered_output_path).unwrap_or(&1);
             *resolved_output = Some(PinnedOutput {
                 output_path: output_path.clone(),
                 canonical_key: unnumbered_output_path.clone(),
@@ -5967,18 +6190,30 @@ async fn download_file(
                     final_filename = truncated_name;
                 }
 
-                if let Some(old_key) = initial_canonical_key.take() {
-                    if let Some(prev_count) = prev_used_counter {
-                        used_filenames.insert(old_key, prev_count);
-                    } else {
-                        used_filenames.remove(&old_key);
-                    }
-                }
-
                 let unnumbered_new_path = output_path.clone();
-                prev_used_counter = used_filenames.get(&unnumbered_new_path).copied();
-                let (resolved_path, was_renamed) =
-                    resolve_unique_output_path(&output_path, args, used_filenames, dir_cache)?;
+                let (resolved_path, was_renamed, next_counter) = if let Some(shared) =
+                    shared_used_filenames
+                {
+                    let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    prev_used_counter = map.get(&unnumbered_new_path).copied();
+                    let (rp, wr) =
+                        resolve_unique_output_path(&output_path, args, &mut map, dir_cache)?;
+                    let nc = *map.get(&unnumbered_new_path).unwrap_or(&1);
+                    (rp, wr, nc)
+                } else {
+                    if let Some(old_key) = initial_canonical_key.take() {
+                        if let Some(prev_count) = prev_used_counter {
+                            used_filenames.insert(old_key, prev_count);
+                        } else {
+                            used_filenames.remove(&old_key);
+                        }
+                    }
+                    prev_used_counter = used_filenames.get(&unnumbered_new_path).copied();
+                    let (rp, wr) =
+                        resolve_unique_output_path(&output_path, args, used_filenames, dir_cache)?;
+                    let nc = *used_filenames.get(&unnumbered_new_path).unwrap_or(&1);
+                    (rp, wr, nc)
+                };
                 if was_renamed && !args.quiet {
                     eprintln!(
                         "Filename collision: '{}' -> '{}'",
@@ -5990,7 +6225,6 @@ async fn download_file(
                 if let Some(fname) = output_path.file_name().and_then(|s| s.to_str()) {
                     final_filename = fname.to_string();
                 }
-                let next_counter = *used_filenames.get(&unnumbered_new_path).unwrap_or(&1);
                 *resolved_output = Some(PinnedOutput {
                     output_path: output_path.clone(),
                     canonical_key: unnumbered_new_path.clone(),
@@ -6412,8 +6646,8 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
     let mut writer = TokBufWriter::with_capacity(buf_capacity, writer_dest);
 
     // Progress Bar Setup
-    // Hide progress bar when writing to stdout to avoid polluting the output
-    let pb = if args.quiet || is_stdout_dest {
+    // Hide progress bar for stdout or concurrent downloads to avoid garbling output
+    let pb = if args.quiet || is_stdout_dest || args.max_concurrent > 1 {
         ProgressBar::hidden()
     } else if let Some(len) = remaining_bytes {
         let pb = ProgressBar::new(len);
@@ -6591,26 +6825,30 @@ async fn main() -> ExitCode {
         },
         () = shutdown_signal() => {
             let keep_temp = KEEP_TEMP_ON_CANCEL.load(Ordering::SeqCst);
-            let temp_path = CURRENT_TEMP_PATH.lock().unwrap().take();
+            let temp_paths: Vec<(PathBuf, Dir)> = CURRENT_TEMP_PATHS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain()
+                .collect();
 
-            if keep_temp {
-                if let Some((_, tp)) = temp_path {
+            if temp_paths.is_empty() {
+                eprintln!("\nDownload cancelled.");
+            } else if keep_temp {
+                for (tp, _) in temp_paths {
                     eprintln!("\nDownload cancelled. Keeping temporary file: {}", tp.display());
-                    eprintln!("Resume with: {} --temp --continue <url>", env!("CARGO_PKG_NAME"));
-                } else {
-                    eprintln!("\nDownload cancelled.");
                 }
+                eprintln!("Resume with: {} --temp --continue <url>", env!("CARGO_PKG_NAME"));
             } else {
-                if let Some((dir, tp)) = temp_path {
-                    // Blocking I/O is acceptable here: the runtime is shutting down
-                    // and no other tasks can be running. The unlink goes through the
-                    // pinned directory handle, not the ambient path.
-                    let removed = tp.file_name().is_some_and(|name| dir.remove_file(name).is_ok());
-                    if removed {
-                        eprintln!("\nDownload cancelled. Temporary file removed.");
-                    } else {
-                        eprintln!("\nDownload cancelled.");
+                // Blocking I/O is acceptable here: the runtime is shutting down
+                // and no other tasks can be running. Unlinks go through pinned dir handles.
+                let mut removed_any = false;
+                for (tp, dir) in temp_paths {
+                    if tp.file_name().is_some_and(|name| dir.remove_file(name).is_ok()) {
+                        removed_any = true;
                     }
+                }
+                if removed_any {
+                    eprintln!("\nDownload cancelled. Temporary file(s) removed.");
                 } else {
                     eprintln!("\nDownload cancelled.");
                 }

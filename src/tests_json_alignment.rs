@@ -441,6 +441,8 @@ fn test_json_argument_validation_scenarios() {
         timeout: 300,
         retries: 1,
         min_speed: None,
+        max_concurrent: 1,
+        max_concurrent_per_domain: 1,
         user_agent: None,
         header: Vec::new(),
         referer: None,
