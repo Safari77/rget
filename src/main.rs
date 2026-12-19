@@ -21,6 +21,7 @@
 //! - TLS protocol version selection via --tls12 and --tls13
 //! - HTTP/1.1, HTTP/2, and HTTP/3 support (--http1.1, --http2, --http3)
 //! - .netrc credential lookup via --netrc and --netrc-file
+//! - In-memory ETag / If-None-Match / If-Range validation for mid-download changes
 //! - HSTS Persistence to enforce HTTPS for known hosts
 //! - End-of-stream Content-Length verification (truncated download detection)
 //! - Hash verification (--json-verify-hash) always writes via temp file + atomic rename
@@ -70,8 +71,8 @@ use reqwest::{
     Client, Identity, Method, Response, StatusCode,
     header::{
         AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE,
-        HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE, LAST_MODIFIED, LOCATION,
-        PROXY_AUTHORIZATION, RANGE, STRICT_TRANSPORT_SECURITY,
+        ETAG, HeaderMap, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
+        LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION, RANGE, STRICT_TRANSPORT_SECURITY,
     },
 };
 use rustls::ClientConfig;
@@ -266,6 +267,7 @@ struct ResolvedTarget {
     content_length: Option<u64>,
     content_disposition: Option<String>,
     last_modified: Option<String>,
+    etag: Option<String>,
     same_host: bool,
     /// Present when a 405 fallback GET ignored `Range: bytes=0-0` and returned a
     /// full `200 OK` body stream — reusing it avoids aborting the socket and
@@ -324,6 +326,7 @@ pub enum PermanentError {
     RedirectDisallowed { status: u16, location: String },
     CrossHostRedirect { status: u16, from: String, to: String },
     ContentRangeMismatch { requested: u64, received: u64 },
+    RemoteFileChanged(String),
     RedirectWithoutLocation(u16),
     RedirectOnGet { status: u16, location: String },
 
@@ -460,6 +463,13 @@ impl std::fmt::Display for PermanentError {
                 write!(
                     f,
                     "Content-Range mismatch: requested byte {requested}, server returned byte {received}. Aborting to prevent file corruption."
+                )
+            },
+            Self::RemoteFileChanged(url) => {
+                write!(
+                    f,
+                    "Remote file '{}' kept changing mid-download (ETag mismatch). Aborting to prevent file corruption.",
+                    terminal_safe(url)
                 )
             },
             Self::RedirectWithoutLocation(status) => {
@@ -1951,6 +1961,20 @@ fn load_key(path: &str) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
         .map_err(|e| anyhow::anyhow!("Invalid or missing private key in '{path}': {e}"))
 }
 
+/// Returns true when `etag` is a strong entity tag (RFC 9110 §8.8.3.2).
+fn is_strong_etag(etag: &str) -> bool {
+    let trimmed = etag.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("W/")
+}
+
+/// Returns true when both entity tags are present and differ.
+fn etag_changed(previous: Option<&str>, current: Option<&str>) -> bool {
+    match (previous.map(str::trim), current.map(str::trim)) {
+        (Some(prev), Some(curr)) => !prev.is_empty() && !curr.is_empty() && prev != curr,
+        _ => false,
+    }
+}
+
 fn validate_redirect(
     args: &Args,
     status: u16,
@@ -1986,6 +2010,7 @@ async fn resolve_final_url_and_client(
     tls_config: &Option<ClientConfig>,
     cred_scope: Option<&CredentialScope>,
     netrc: Option<&netrc::Netrc>,
+    known_etag: Option<&str>,
     rl_tracker: &mut RateLimitTracker,
 ) -> Result<ResolvedTarget> {
     let redirect_scope = CredentialScope::from_url(&initial_url);
@@ -2066,14 +2091,11 @@ async fn resolve_final_url_and_client(
 
         let same_host = cred_scope.is_some_and(|scope| scope.allows(&current_url));
 
-        let request = apply_request_auth(
-            apply_http_version(client.head(current_url.clone()), args),
-            args,
-            &current_url,
-            netrc,
-            same_host,
-            true,
-        );
+        let mut head_req = apply_http_version(client.head(current_url.clone()), args);
+        if let Some(etag) = known_etag {
+            head_req = head_req.header(IF_NONE_MATCH, etag);
+        }
+        let request = apply_request_auth(head_req, args, &current_url, netrc, same_host, true);
 
         let mut used_range_probe = false;
         let mut response = request.send().await.context("Failed to send HEAD request")?;
@@ -2096,11 +2118,16 @@ async fn resolve_final_url_and_client(
                 );
             }
             rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
+            let mut get_probe = client.get(current_url.clone()).header(RANGE, "bytes=0-0");
+            // Use If-Range (strong tags only) on the Range probe so an unchanged resource
+            // returns 206 instead of 304 (RFC 9110 §13.2.2).
+            if let Some(etag) = known_etag
+                && is_strong_etag(etag)
+            {
+                get_probe = get_probe.header(IF_RANGE, etag);
+            }
             let get_request = apply_request_auth(
-                apply_http_version(
-                    client.get(current_url.clone()).header(RANGE, "bytes=0-0"),
-                    args,
-                ),
+                apply_http_version(get_probe, args),
                 args,
                 &current_url,
                 netrc,
@@ -2141,6 +2168,31 @@ async fn resolve_final_url_and_client(
 
         let status = response.status();
         let headers = response.headers().clone();
+
+        let is_head_not_modified =
+            !used_range_probe && known_etag.is_some() && status == StatusCode::NOT_MODIFIED;
+        if is_head_not_modified {
+            if args.debug {
+                eprintln!(
+                    "[DEBUG] HEAD returned 304 Not Modified for in-memory ETag; remote file unchanged."
+                );
+            }
+            let etag = headers
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(std::string::ToString::to_string)
+                .or_else(|| known_etag.map(std::string::ToString::to_string));
+            return Ok(ResolvedTarget {
+                client,
+                final_url: current_url,
+                content_length: None,
+                content_disposition: None,
+                last_modified: None,
+                etag,
+                same_host,
+                prefetched_get: None,
+            });
+        }
 
         if status.is_redirection() {
             // Drain tiny redirect body if present so keep-alive can reuse the connection
@@ -2193,7 +2245,8 @@ async fn resolve_final_url_and_client(
 
         let mut prefetched_get = None;
 
-        let (content_length, content_disposition, last_modified) = if is_zero_byte_range_probe {
+        let (content_length, content_disposition, last_modified, etag) = if is_zero_byte_range_probe
+        {
             if response.content_length().is_some_and(|n| n <= 16 * 1024) {
                 let _ = response.bytes().await;
             }
@@ -2205,7 +2258,11 @@ async fn resolve_final_url_and_client(
                 .get(LAST_MODIFIED)
                 .and_then(|v| v.to_str().ok())
                 .map(std::string::ToString::to_string);
-            (Some(0), cd, lm)
+            let et = headers
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(std::string::ToString::to_string);
+            (Some(0), cd, lm, et)
         } else if status.is_success() {
             let cl = if status == StatusCode::PARTIAL_CONTENT {
                 // Drain the 1-byte probe body so HTTP/1.1 connection returns to pool!
@@ -2238,12 +2295,16 @@ async fn resolve_final_url_and_client(
                 .get(LAST_MODIFIED)
                 .and_then(|v| v.to_str().ok())
                 .map(std::string::ToString::to_string);
-            (cl, cd, lm)
+            let et = headers
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(std::string::ToString::to_string);
+            (cl, cd, lm, et)
         } else {
             if used_range_probe && response.content_length().is_some_and(|n| n <= 16 * 1024) {
                 let _ = response.bytes().await;
             }
-            (None, None, None)
+            (None, None, None, None)
         };
 
         if status.is_success() || status.is_client_error() || status.is_server_error() {
@@ -2253,6 +2314,7 @@ async fn resolve_final_url_and_client(
                 content_length,
                 content_disposition,
                 last_modified,
+                etag,
                 same_host,
                 prefetched_get,
             });
@@ -2429,6 +2491,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                         &tls_config,
                         cred_scope.as_ref(),
                         netrc.as_ref(),
+                        None,
                         &mut rl_tracker,
                     )
                     .await?;
@@ -2495,12 +2558,14 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
         let mut attempt = 0;
         let mut resolved_output: Option<PinnedOutput> = None;
         let mut dest_touched = false;
+        let mut expected_etag: Option<String> = None;
 
         loop {
             let mut current_args = args.clone();
             if attempt > 0 && dest_touched {
                 current_args.resume = true;
             }
+            let known_etag = if attempt > 0 && dest_touched { expected_etag.clone() } else { None };
             let mut attempt_used_filenames = used_filenames.clone();
 
             let result = async {
@@ -2512,6 +2577,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                     &tls_config,
                     cred_scope.as_ref(),
                     netrc.as_ref(),
+                    known_etag.as_deref(),
                     &mut rl_tracker,
                 )
                 .await?;
@@ -2538,6 +2604,8 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                     resolved.content_length,
                     resolved.content_disposition.as_deref(),
                     resolved.last_modified.as_deref(),
+                    resolved.etag.as_deref(),
+                    &mut expected_etag,
                     &mut attempt_used_filenames,
                     None,
                     &mut dir_cache,
@@ -5102,12 +5170,14 @@ async fn process_json_downloads(
         let mut attempt: u64 = 0;
         let mut resolved_output: Option<PinnedOutput> = None;
         let mut dest_touched = false;
+        let mut expected_etag: Option<String> = None;
 
         let entry_failed = loop {
             let mut current_args = entry_args.clone();
             if attempt > 0 && dest_touched {
                 current_args.resume = true;
             }
+            let known_etag = if attempt > 0 && dest_touched { expected_etag.clone() } else { None };
             let mut attempt_used_filenames = used_filenames.clone();
 
             let result = async {
@@ -5119,6 +5189,7 @@ async fn process_json_downloads(
                     tls_config,
                     cred_scope,
                     netrc,
+                    known_etag.as_deref(),
                     rl_tracker,
                 )
                 .await?;
@@ -5147,6 +5218,8 @@ async fn process_json_downloads(
                     effective_content_length,
                     resolved.content_disposition.as_deref(),
                     resolved.last_modified.as_deref(),
+                    resolved.etag.as_deref(),
+                    &mut expected_etag,
                     &mut attempt_used_filenames,
                     parsed_sha256.as_deref(),
                     dir_cache,
@@ -5336,6 +5409,8 @@ async fn download_file(
     expected_length: Option<u64>,
     content_disposition: Option<&str>,
     head_last_modified: Option<&str>,
+    head_etag: Option<&str>,
+    expected_etag: &mut Option<String>,
     used_filenames: &mut HashMap<PathBuf, u32>,
     expected_sha256: Option<&str>,
     dir_cache: &mut DirCache,
@@ -5470,6 +5545,23 @@ async fn download_file(
         }
     }
 
+    if *dest_touched && etag_changed(expected_etag.as_deref(), head_etag) {
+        if !args.quiet {
+            eprintln!(
+                "Remote file changed mid-download (ETag changed: '{}' -> '{}'), restarting from byte 0.",
+                terminal_safe(expected_etag.as_deref().unwrap_or("")),
+                terminal_safe(head_etag.unwrap_or(""))
+            );
+        }
+        start_byte = 0;
+        force_truncate = true;
+        *expected_etag = head_etag.map(std::string::ToString::to_string);
+    } else if expected_etag.is_none()
+        && let Some(et) = head_etag
+    {
+        *expected_etag = Some(et.to_string());
+    }
+
     let response;
     let mut content_length;
     let mut get_last_modified;
@@ -5512,6 +5604,11 @@ async fn download_file(
             let mut request = apply_http_version(client.get(url.clone()), args);
             if range_sent {
                 request = request.header(RANGE, format!("bytes={start_byte}-"));
+                if let Some(etag) = expected_etag.as_deref()
+                    && is_strong_etag(etag)
+                {
+                    request = request.header(IF_RANGE, etag);
+                }
             }
 
             if should_send_ims
@@ -5656,6 +5753,44 @@ async fn download_file(
             .get(LAST_MODIFIED)
             .and_then(|v| v.to_str().ok())
             .map(std::string::ToString::to_string);
+
+        let get_etag = current_response
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(std::string::ToString::to_string);
+
+        if range_sent
+            && status == StatusCode::PARTIAL_CONTENT
+            && etag_changed(expected_etag.as_deref(), get_etag.as_deref())
+        {
+            if cd_redirect_count >= MAX_REDIRECTS {
+                return Err(PermanentError::RemoteFileChanged(url.to_string()).into());
+            }
+            cd_redirect_count += 1;
+            if !args.quiet {
+                eprintln!(
+                    "Remote file changed mid-download (ETag changed: '{}' -> '{}'), restarting from byte 0.",
+                    terminal_safe(expected_etag.as_deref().unwrap_or("")),
+                    terminal_safe(get_etag.as_deref().unwrap_or(""))
+                );
+            }
+            *expected_etag = get_etag;
+            start_byte = 0;
+            force_truncate = true;
+            continue;
+        }
+
+        if status == StatusCode::OK {
+            if *dest_touched && etag_changed(expected_etag.as_deref(), get_etag.as_deref()) {
+                force_truncate = true;
+            }
+            if get_etag.is_some() {
+                *expected_etag = get_etag;
+            }
+        } else if expected_etag.is_none() && get_etag.is_some() {
+            *expected_etag = get_etag;
+        }
 
         if args.resume && start_byte > 0 {
             if status == StatusCode::PARTIAL_CONTENT {

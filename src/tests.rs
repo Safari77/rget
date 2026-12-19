@@ -3205,6 +3205,7 @@ async fn test_resolve_redirect_flags_end_to_end() {
         &None,
         None,
         None,
+        None,
         &mut rl,
     )
     .await
@@ -3222,6 +3223,7 @@ async fn test_resolve_redirect_flags_end_to_end() {
         &None,
         None,
         None,
+        None,
         &mut rl,
     )
     .await
@@ -3237,7 +3239,7 @@ async fn test_resolve_redirect_flags_end_to_end() {
     let a = base_args(0, false, false);
     let final_url = Url::parse(&format!("http://127.0.0.1:{port}/final")).unwrap();
     let resolved = resolve_final_url_and_client(
-        final_url, &a, &mut cache, &mut hsts, &None, None, None, &mut rl,
+        final_url, &a, &mut cache, &mut hsts, &None, None, None, None, &mut rl,
     )
     .await
     .expect("--max-redirects 0 must still allow direct 200");
@@ -3249,6 +3251,7 @@ async fn test_resolve_redirect_flags_end_to_end() {
         &mut cache,
         &mut hsts,
         &None,
+        None,
         None,
         None,
         &mut rl,
@@ -3264,11 +3267,12 @@ async fn test_resolve_redirect_flags_end_to_end() {
     // --no-redirect rejects /hop1 with RedirectDisallowed
     cache.clear();
     let a = base_args(MAX_REDIRECTS, true, false);
-    let err =
-        resolve_final_url_and_client(url, &a, &mut cache, &mut hsts, &None, None, None, &mut rl)
-            .await
-            .err()
-            .expect("--no-redirect must reject 302");
+    let err = resolve_final_url_and_client(
+        url, &a, &mut cache, &mut hsts, &None, None, None, None, &mut rl,
+    )
+    .await
+    .err()
+    .expect("--no-redirect must reject 302");
     assert!(matches!(
         err.downcast_ref::<PermanentError>(),
         Some(PermanentError::RedirectDisallowed { status: 302, .. })
@@ -3279,7 +3283,7 @@ async fn test_resolve_redirect_flags_end_to_end() {
     let cross_url = Url::parse(&format!("http://127.0.0.1:{port}/cross")).unwrap();
     let a = base_args(MAX_REDIRECTS, false, true);
     let err = resolve_final_url_and_client(
-        cross_url, &a, &mut cache, &mut hsts, &None, None, None, &mut rl,
+        cross_url, &a, &mut cache, &mut hsts, &None, None, None, None, &mut rl,
     )
     .await
     .err()
@@ -3444,6 +3448,7 @@ async fn test_netrc_sends_auth_same_host_and_strips_on_redirect() {
         &None,
         scope.as_ref(),
         Some(&loaded),
+        None,
         &mut rl,
     )
     .await
@@ -3468,6 +3473,211 @@ async fn test_netrc_sends_auth_same_host_and_strips_on_redirect() {
     .build()
     .unwrap();
     assert!(!req_denied.headers().contains_key(AUTHORIZATION));
+
+    server.abort();
+}
+
+#[test]
+fn test_etag_helpers() {
+    assert!(is_strong_etag("\"abc\""));
+    assert!(!is_strong_etag("W/\"abc\""));
+    assert!(!is_strong_etag("   "));
+    assert!(!is_strong_etag(""));
+
+    assert!(!etag_changed(None, Some("\"v1\"")));
+    assert!(!etag_changed(Some("\"v1\""), None));
+    assert!(!etag_changed(Some("\"v1\""), Some("\"v1\"")));
+    assert!(!etag_changed(Some("\"v1\""), Some(" \"v1\" ")));
+    assert!(etag_changed(Some("\"v1\""), Some("\"v2\"")));
+    assert!(etag_changed(Some("\"v1\""), Some("W/\"v1\"")));
+    assert!(etag_changed(Some("W/\"v1\""), Some("W/\"v2\"")));
+}
+
+#[tokio::test]
+async fn test_etag_mid_download_if_none_match_and_restart() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_head_inm = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let seen_get_if_range = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+    let inm_clone = Arc::clone(&seen_head_inm);
+    let if_range_clone = Arc::clone(&seen_get_if_range);
+    let changed_get_count = Arc::new(AtomicUsize::new(0));
+    let changed_clone = Arc::clone(&changed_get_count);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let mut buf = [0u8; 4096];
+            let Ok(n) = sock.read(&mut buf).await else { continue };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let mut first = req.lines().next().unwrap_or("").split_whitespace();
+            let method = first.next().unwrap_or("GET");
+            let path = first.next().unwrap_or("/");
+            let header = |name: &str| {
+                req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                })
+            };
+
+            let resp = match (method, path) {
+                ("HEAD", "/unchanged") => {
+                    let inm = header("if-none-match");
+                    inm_clone.lock().unwrap().push(inm.clone());
+                    if inm.as_deref() == Some("\"v1\"") {
+                        "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                },
+                ("GET", "/unchanged") => {
+                    if_range_clone.lock().unwrap().push(header("if-range"));
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n56789"
+                        .to_string()
+                },
+                ("HEAD", "/changed") => {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                },
+                ("GET", "/changed") => {
+                    let count = changed_clone.fetch_add(1, Ordering::SeqCst);
+                    if count == 0 {
+                        // Simulate remote file rotating between HEAD and resumed GET (206 with new ETag)
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nBBBB"
+                            .to_string()
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nNEWDATA!"
+                            .to_string()
+                    }
+                },
+                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = make_args();
+    args.insecure = true;
+    args.no_proxy = true;
+    args.disable_hsts = true;
+    args.resume = true;
+
+    let mut cache = HashMap::new();
+    let mut hsts = HstsMap::new();
+    let mut rl = RateLimitTracker::default();
+    let mut dir_cache = DirCache::default();
+
+    // Case 1: unchanged file via HEAD If-None-Match -> 304, then GET Range + If-Range -> 206
+    let file_unchanged = dir.path().join("unchanged.bin");
+    std::fs::write(&file_unchanged, b"01234").unwrap();
+    args.output = Some(file_unchanged.to_str().unwrap().to_string());
+    let url_unchanged = Url::parse(&format!("http://127.0.0.1:{port}/unchanged")).unwrap();
+    let resolved = resolve_final_url_and_client(
+        url_unchanged,
+        &args,
+        &mut cache,
+        &mut hsts,
+        &None,
+        None,
+        None,
+        Some("\"v1\""),
+        &mut rl,
+    )
+    .await
+    .expect("HEAD 304 for matching ETag must succeed");
+    assert_eq!(resolved.etag.as_deref(), Some("\"v1\""));
+
+    let mut expected_etag = Some("\"v1\"".to_string());
+    let mut used = HashMap::new();
+    let mut pinned = None;
+    let mut dest_touched = true;
+    download_file(
+        &resolved.client,
+        &resolved.final_url,
+        resolved.prefetched_get,
+        &args,
+        resolved.content_length,
+        resolved.content_disposition.as_deref(),
+        resolved.last_modified.as_deref(),
+        resolved.etag.as_deref(),
+        &mut expected_etag,
+        &mut used,
+        None,
+        &mut dir_cache,
+        &mut pinned,
+        &mut dest_touched,
+        false,
+        None,
+        &mut rl,
+    )
+    .await
+    .expect("resumed download with unchanged ETag should succeed");
+
+    assert_eq!(std::fs::read(&file_unchanged).unwrap(), b"0123456789");
+    assert_eq!(seen_head_inm.lock().unwrap().as_slice(), &[Some("\"v1\"".to_string())]);
+    assert_eq!(seen_get_if_range.lock().unwrap().as_slice(), &[Some("\"v1\"".to_string())]);
+
+    // Case 2: changed file between HEAD and resumed GET (206 returns "v2" instead of "v1")
+    let file_changed = dir.path().join("changed.bin");
+    std::fs::write(&file_changed, b"AAAA").unwrap();
+    args.output = Some(file_changed.to_str().unwrap().to_string());
+    let url_changed = Url::parse(&format!("http://127.0.0.1:{port}/changed")).unwrap();
+    let resolved = resolve_final_url_and_client(
+        url_changed,
+        &args,
+        &mut cache,
+        &mut hsts,
+        &None,
+        None,
+        None,
+        Some("\"v1\""),
+        &mut rl,
+    )
+    .await
+    .unwrap();
+    let mut expected_etag = Some("\"v1\"".to_string());
+    let mut used = HashMap::new();
+    let mut pinned = None;
+    let mut dest_touched = true;
+    download_file(
+        &resolved.client,
+        &resolved.final_url,
+        resolved.prefetched_get,
+        &args,
+        resolved.content_length,
+        resolved.content_disposition.as_deref(),
+        resolved.last_modified.as_deref(),
+        resolved.etag.as_deref(),
+        &mut expected_etag,
+        &mut used,
+        None,
+        &mut dir_cache,
+        &mut pinned,
+        &mut dest_touched,
+        false,
+        None,
+        &mut rl,
+    )
+    .await
+    .expect("ETag mismatch on 206 must restart from byte 0");
+
+    assert_eq!(std::fs::read(&file_changed).unwrap(), b"NEWDATA!");
+    assert_eq!(expected_etag.as_deref(), Some("\"v2\""));
+    assert_eq!(changed_get_count.load(Ordering::SeqCst), 2);
 
     server.abort();
 }
