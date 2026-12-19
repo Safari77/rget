@@ -24,6 +24,7 @@
 //! - In-memory ETag / If-None-Match / If-Range validation for mid-download changes
 //! - Slow-drip transfer detection via configurable --min-speed (BYTES/WINDOW)
 //! - Parallel downloads with --max-concurrent and --max-concurrent-per-domain
+//! - Distinct exit codes for CLI/config/URL, DNS, connect, timeout, TLS, auth, HTTP, I/O, and checksum errors
 //! - HSTS Persistence to enforce HTTPS for known hosts
 //! - End-of-stream Content-Length verification (truncated download detection)
 //! - Hash verification (--json-verify-hash) always writes via temp file + atomic rename
@@ -304,6 +305,219 @@ impl Drop for TempPathGuard {
             guard.remove(key);
         }
     }
+}
+
+const EXIT_CLI_OR_CONFIG: u8 = 2;
+const EXIT_PROXY_DNS: u8 = 5;
+const EXIT_HOST_DNS: u8 = 6;
+const EXIT_CONNECT: u8 = 7;
+const EXIT_AUTH: u8 = 22;
+const EXIT_FILE_WRITE: u8 = 23;
+const EXIT_FILE_READ: u8 = 26;
+const EXIT_TIMEOUT: u8 = 28;
+const EXIT_CHECKSUM: u8 = 30;
+const EXIT_TLS_HANDSHAKE: u8 = 35;
+const EXIT_HTTP_4XX: u8 = 40;
+const EXIT_HTTP_5XX: u8 = 50;
+const EXIT_TLS_CERT_VERIFY: u8 = 60;
+
+#[derive(Debug)]
+struct ExitCodeError {
+    code: u8,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for ExitCodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for ExitCodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+#[derive(Debug)]
+struct ProxyRequestError(anyhow::Error);
+
+impl std::fmt::Display for ProxyRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ProxyRequestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn with_exit_code(code: u8, err: impl Into<anyhow::Error>) -> anyhow::Error {
+    ExitCodeError { code, source: err.into() }.into()
+}
+
+fn wrap_send_err(via_proxy: bool, err: reqwest::Error, context: &'static str) -> anyhow::Error {
+    let err = anyhow::Error::from(err).context(context);
+    if via_proxy { ProxyRequestError(err).into() } else { err }
+}
+
+fn is_cert_verify_message(msg: &str) -> bool {
+    msg.contains("invalid peer certificate")
+        || msg.contains("certificate expired")
+        || msg.contains("unknown issuer")
+        || msg.contains("cert is not valid")
+        || msg.contains("self signed")
+        || msg.contains("certificate verify failed")
+        || msg.contains("bad certificate")
+        || msg.contains("revoked")
+        || msg.contains("invalid certificate")
+}
+
+fn is_tls_handshake_message(msg: &str) -> bool {
+    msg.contains("unrecognized name")
+        || msg.contains("handshake failure")
+        || msg.contains("tls handshake")
+        || msg.contains("received corrupt message")
+        || msg.contains("no application protocol")
+        || msg.contains("protocol version")
+        || msg.contains("alert received")
+        || msg.contains("unexpected message")
+        || msg.contains("rustls")
+}
+
+fn is_dns_message(msg: &str) -> bool {
+    msg.contains("failed to resolve")
+        || msg.contains("dns error")
+        || msg.contains("failed to lookup address")
+        || msg.contains("no record found")
+        || msg.contains("name or service not known")
+        || msg.contains("nodename nor servname")
+        || msg.contains("temporary failure in name resolution")
+        || msg.contains("nxdomain")
+}
+
+fn is_connect_message(msg: &str) -> bool {
+    msg.contains("connection refused")
+        || msg.contains("connection reset")
+        || msg.contains("network is unreachable")
+        || msg.contains("host is unreachable")
+        || msg.contains("failed to connect")
+}
+
+fn exit_code_for_http_status(status: u16) -> Option<u8> {
+    match status {
+        401 | 407 => Some(EXIT_AUTH),
+        400..=499 => Some(EXIT_HTTP_4XX),
+        500..=599 => Some(EXIT_HTTP_5XX),
+        _ => None,
+    }
+}
+
+fn classify_exit_code(err: &anyhow::Error) -> u8 {
+    let via_proxy = err.chain().any(|c| c.downcast_ref::<ProxyRequestError>().is_some());
+
+    for cause in err.chain() {
+        if cause.downcast_ref::<ReadTimeout>().is_some() {
+            return EXIT_TIMEOUT;
+        }
+        if let Some(pe) = cause.downcast_ref::<PermanentError>() {
+            return match pe {
+                PermanentError::HttpClientError(code)
+                | PermanentError::HttpRateLimited { status: code, .. } => {
+                    exit_code_for_http_status(*code).unwrap_or(1)
+                },
+                PermanentError::JsonHashMismatch { .. }
+                | PermanentError::JsonHashMissing(_)
+                | PermanentError::JsonHashUnsupportedAlgo(_)
+                | PermanentError::JsonHashInvalidFormat { .. } => EXIT_CHECKSUM,
+                PermanentError::CaFileError(_) => EXIT_TLS_CERT_VERIFY,
+                PermanentError::ClientCertError(_) => EXIT_TLS_HANDSHAKE,
+                PermanentError::NoSafeIpv4(_)
+                | PermanentError::NoSafeIpv6(_)
+                | PermanentError::NoSafePublicIp(_) => EXIT_HOST_DNS,
+                PermanentError::InvalidArguments(_)
+                | PermanentError::NoIfModifiedSinceWithoutNewer
+                | PermanentError::KeepExtensionWithoutMultipleCopies
+                | PermanentError::OutputDirNotFound(_)
+                | PermanentError::OutputDirNotADirectory(_)
+                | PermanentError::JsonVerifyHashWithoutHashField
+                | PermanentError::JsonUrlFieldRequired
+                | PermanentError::ProxyIpPolicyConflict(_)
+                | PermanentError::InsecureUrl(_)
+                | PermanentError::UnsupportedScheme(_)
+                | PermanentError::ClientBuilderError(_)
+                | PermanentError::NetrcError(_) => EXIT_CLI_OR_CONFIG,
+                PermanentError::FileAlreadyExists(_)
+                | PermanentError::TruncatedFilenameExists(_)
+                | PermanentError::FilenameTooLong
+                | PermanentError::IsASymlink(_)
+                | PermanentError::FileAppearedDuringDownload(_)
+                | PermanentError::BlockDeviceNotAllowed(_)
+                | PermanentError::CharDeviceNotAllowed(_)
+                | PermanentError::FileOwnerMismatch { .. } => EXIT_FILE_WRITE,
+                _ => 1,
+            };
+        }
+        if let Some(tls_err) = cause.downcast_ref::<rustls::Error>() {
+            return match tls_err {
+                rustls::Error::InvalidCertificate(_)
+                | rustls::Error::InvalidCertRevocationList(_) => EXIT_TLS_CERT_VERIFY,
+                _ => EXIT_TLS_HANDSHAKE,
+            };
+        }
+    }
+
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
+            if let Some(status) = req_err.status()
+                && let Some(code) = exit_code_for_http_status(status.as_u16())
+            {
+                return code;
+            }
+            if req_err.is_timeout() {
+                return EXIT_TIMEOUT;
+            }
+        }
+    }
+
+    for cause in err.chain() {
+        let msg = cause.to_string().to_lowercase();
+        if is_cert_verify_message(&msg) {
+            return EXIT_TLS_CERT_VERIFY;
+        }
+        if is_tls_handshake_message(&msg) {
+            return EXIT_TLS_HANDSHAKE;
+        }
+    }
+
+    for cause in err.chain() {
+        let msg = cause.to_string().to_lowercase();
+        if is_dns_message(&msg) {
+            return if via_proxy { EXIT_PROXY_DNS } else { EXIT_HOST_DNS };
+        }
+    }
+
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>()
+            && req_err.is_connect()
+        {
+            return EXIT_CONNECT;
+        }
+        let msg = cause.to_string().to_lowercase();
+        if is_connect_message(&msg) {
+            return EXIT_CONNECT;
+        }
+    }
+
+    for cause in err.chain() {
+        if let Some(tagged) = cause.downcast_ref::<ExitCodeError>() {
+            return tagged.code;
+        }
+    }
+
+    1
 }
 
 #[derive(Debug)]
@@ -2158,7 +2372,8 @@ async fn resolve_final_url_and_client(
             eprintln!("-> Requesting: {current_url}");
         }
 
-        let client = if is_env_proxy_configured(&current_url, args) {
+        let via_proxy = is_env_proxy_configured(&current_url, args);
+        let client = if via_proxy {
             if args.http3 {
                 return Err(PermanentError::InvalidArguments(
                     "--http3 cannot be used with an HTTP proxy".to_string(),
@@ -2222,7 +2437,10 @@ async fn resolve_final_url_and_client(
         let request = apply_request_auth(head_req, args, &current_url, netrc, same_host, true);
 
         let mut used_range_probe = false;
-        let mut response = request.send().await.context("Failed to send HEAD request")?;
+        let mut response = request
+            .send()
+            .await
+            .map_err(|e| wrap_send_err(via_proxy, e, "Failed to send HEAD request"))?;
         rl_tracker.record_response(
             &current_url,
             &Method::HEAD,
@@ -2258,7 +2476,10 @@ async fn resolve_final_url_and_client(
                 same_host,
                 false,
             );
-            response = get_request.send().await.context("Failed to send GET request")?;
+            response = get_request
+                .send()
+                .await
+                .map_err(|e| wrap_send_err(via_proxy, e, "Failed to send GET request"))?;
             rl_tracker.record_response(
                 &current_url,
                 &Method::GET,
@@ -2628,7 +2849,7 @@ async fn run_batch_parallel(
     used_filenames: &mut HashMap<PathBuf, u32>,
     tls_config: &Arc<Option<ClientConfig>>,
     netrc: Option<&Arc<netrc::Netrc>>,
-) -> usize {
+) -> (usize, Option<u8>) {
     let limiter = Arc::new(ConcurrencyLimiter::new(max_concurrent, max_concurrent_per_domain));
     let shared_clients = Arc::new(std::sync::Mutex::new(client_cache.clone()));
     let shared_hsts = Arc::new(std::sync::Mutex::new(hsts_db.clone()));
@@ -2697,14 +2918,17 @@ async fn run_batch_parallel(
     }
 
     let mut failed_count: usize = 0;
+    let mut first_exit_code: Option<u8> = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok((url, Err(e))) => {
+                let _ = first_exit_code.get_or_insert_with(|| classify_exit_code(&e));
                 eprintln!("Failed to download {url}: {e:#}");
                 failed_count += 1;
             },
             Ok((_url, Ok(()))) => {},
             Err(join_err) => {
+                let _ = first_exit_code.get_or_insert(1);
                 eprintln!("Download task failed: {join_err}");
                 failed_count += 1;
             },
@@ -2714,7 +2938,7 @@ async fn run_batch_parallel(
     *client_cache = shared_clients.lock().unwrap_or_else(|e| e.into_inner()).clone();
     *hsts_db = shared_hsts.lock().unwrap_or_else(|e| e.into_inner()).clone();
     *used_filenames = shared_used.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    failed_count
+    (failed_count, first_exit_code)
 }
 
 async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
@@ -2731,12 +2955,22 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
         let reader: Box<dyn BufRead> = if input_path == "-" {
             Box::new(BufReader::new(std::io::stdin()))
         } else {
-            let f = File::open(input_path).context("Failed to open input file")?;
+            let f = File::open(input_path).map_err(|e| {
+                with_exit_code(
+                    EXIT_FILE_READ,
+                    anyhow::Error::from(e).context("Failed to open input file"),
+                )
+            })?;
             Box::new(BufReader::new(f))
         };
 
         for line in reader.lines() {
-            let line = line?;
+            let line = line.map_err(|e| {
+                with_exit_code(
+                    EXIT_FILE_READ,
+                    anyhow::Error::from(e).context("Failed to read input file"),
+                )
+            })?;
             let trimmed = line.trim();
             if !trimmed.is_empty() && !trimmed.starts_with('#') {
                 all_urls.push(trimmed.to_string());
@@ -2837,6 +3071,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
     let mut client_cache: HashMap<String, Client> = HashMap::new();
     let mut rl_tracker = RateLimitTracker::new();
     let mut overall_success = true;
+    let mut first_exit_code: Option<u8> = None;
     let max_retries = if args.retries == 0 { u64::MAX } else { args.retries };
 
     let mut used_filenames: HashMap<PathBuf, u32> = HashMap::new();
@@ -2868,12 +3103,13 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                     });
                 },
                 Err(e) => {
+                    let _ = first_exit_code.get_or_insert(EXIT_CLI_OR_CONFIG);
                     eprintln!("Error parsing URL '{url_str}': {e}");
                     overall_success = false;
                 },
             }
         }
-        let failed = run_batch_parallel(
+        let (failed, batch_code) = run_batch_parallel(
             jobs,
             args.max_concurrent,
             args.max_concurrent_per_domain,
@@ -2885,15 +3121,26 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
         )
         .await;
         if failed > 0 {
+            if let Some(code) = batch_code {
+                let _ = first_exit_code.get_or_insert(code);
+            }
             overall_success = false;
         }
-        return if overall_success { Ok(()) } else { bail!("One or more downloads failed") };
+        return if overall_success {
+            Ok(())
+        } else {
+            Err(with_exit_code(
+                first_exit_code.unwrap_or(1),
+                anyhow::anyhow!("One or more downloads failed"),
+            ))
+        };
     }
 
     for url_str in &urls {
         let url = match Url::parse(url_str) {
             Ok(u) => u,
             Err(e) => {
+                let _ = first_exit_code.get_or_insert(EXIT_CLI_OR_CONFIG);
                 eprintln!("Error parsing URL '{url_str}': {e}");
                 overall_success = false;
                 continue;
@@ -2954,6 +3201,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                     },
                     Err(e) => {
                         if is_permanent_error(&e) || attempt >= max_retries {
+                            let _ = first_exit_code.get_or_insert_with(|| classify_exit_code(&e));
                             eprintln!("Failed: {e:#}");
                             overall_success = false;
                             break;
@@ -3002,6 +3250,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
         )
         .await
         {
+            let _ = first_exit_code.get_or_insert_with(|| classify_exit_code(&e));
             eprintln!("Failed to download {url}: {e:#}");
             overall_success = false;
         }
@@ -3010,7 +3259,14 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
         }
     }
 
-    if overall_success { Ok(()) } else { bail!("One or more downloads failed") }
+    if overall_success {
+        Ok(())
+    } else {
+        Err(with_exit_code(
+            first_exit_code.unwrap_or(1),
+            anyhow::anyhow!("One or more downloads failed"),
+        ))
+    }
 }
 
 /// Truncate a string to fit within a maximum byte limit, respecting UTF-8 boundaries.
@@ -3164,10 +3420,13 @@ async fn resolve_safe_ips(url: &Url, args: &Args) -> Result<Vec<SocketAddr>> {
                 &DNS_RESOLVER
             };
 
-            let lookup = resolver
-                .lookup_ip(host_str)
-                .await
-                .with_context(|| format!("Failed to resolve hostname '{host_str}'"))?;
+            let lookup = resolver.lookup_ip(host_str).await.map_err(|e| {
+                with_exit_code(
+                    EXIT_HOST_DNS,
+                    anyhow::Error::from(e)
+                        .context(format!("Failed to resolve hostname '{host_str}'")),
+                )
+            })?;
 
             let safe_addrs: Vec<SocketAddr> = lookup
                 .iter()
@@ -4505,21 +4764,28 @@ fn parse_decimal(s: &str) -> Option<u64> {
 
 /// Check if an error is permanent (should not be retried)
 fn is_permanent_error(err: &anyhow::Error) -> bool {
-    // 1. Check our custom permanent errors
-    if let Some(pe) = err.downcast_ref::<PermanentError>() {
-        // HttpClientError and HttpRateLimited carry HTTP error statuses.
-        // 5xx server errors, 429 Too Many Requests, and any response with
-        // an explicit RateLimit / Retry-After wait or rate-limit problem type
-        // are transient and should be retried; other 4xx errors are permanent.
-        match pe {
-            PermanentError::HttpClientError(code) => return *code < 500 && *code != 429,
-            PermanentError::HttpRateLimited { status, wait, problem_detail } => {
-                if *status >= 500 || *status == 429 || wait.is_some() || problem_detail.is_some() {
-                    return false;
-                }
-                return true;
-            },
-            _ => return true,
+    // 1. Check our custom permanent errors anywhere in the chain (wrappers such as
+    // ExitCodeError or ProxyRequestError may sit above PermanentError).
+    for cause in err.chain() {
+        if let Some(pe) = cause.downcast_ref::<PermanentError>() {
+            // HttpClientError and HttpRateLimited carry HTTP error statuses.
+            // 5xx server errors, 429 Too Many Requests, and any response with
+            // an explicit RateLimit / Retry-After wait or rate-limit problem type
+            // are transient and should be retried; other 4xx errors are permanent.
+            match pe {
+                PermanentError::HttpClientError(code) => return *code < 500 && *code != 429,
+                PermanentError::HttpRateLimited { status, wait, problem_detail } => {
+                    if *status >= 500
+                        || *status == 429
+                        || wait.is_some()
+                        || problem_detail.is_some()
+                    {
+                        return false;
+                    }
+                    return true;
+                },
+                _ => return true,
+            }
         }
     }
 
@@ -5111,12 +5377,16 @@ fn parse_digest_field(digest: &str) -> Option<(&str, &str)> {
 /// Compute SHA256 hex digest of a file.
 /// Uses `DirCache` for TOCTOU-safe reopening on Linux.
 fn sha256_file(path: &Path, cache: &mut DirCache) -> Result<String> {
-    let mut file =
-        open_for_read(path, cache).context("Failed to open file for hash verification")?;
+    let mut file = open_for_read(path, cache).map_err(|e| {
+        with_exit_code(
+            EXIT_FILE_READ,
+            anyhow::Error::from(e).context("Failed to open file for hash verification"),
+        )
+    })?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = file.read(&mut buf).map_err(|e| with_exit_code(EXIT_FILE_READ, e))?;
         if n == 0 {
             break;
         }
@@ -5216,7 +5486,13 @@ async fn fetch_json_body(
             false,
         );
 
-        let resp = request.send().await.context("Failed to send GET request for JSON")?;
+        let resp = request.send().await.map_err(|e| {
+            wrap_send_err(
+                is_env_proxy_configured(url, args),
+                e,
+                "Failed to send GET request for JSON",
+            )
+        })?;
         let status = resp.status();
 
         if status.is_redirection() {
@@ -5460,12 +5736,14 @@ async fn process_json_downloads(
 
     let total = entries.len();
     let mut failed_count: usize = 0;
+    let mut first_exit_code: Option<u8> = None;
     let mut jobs: Vec<DownloadJob> = Vec::with_capacity(total);
 
     for entry in &entries {
         let url = match Url::parse(&entry.url) {
             Ok(u) => u,
             Err(e) => {
+                let _ = first_exit_code.get_or_insert(EXIT_CLI_OR_CONFIG);
                 eprintln!("Error parsing URL '{}': {}", terminal_safe(&entry.url), e);
                 failed_count += 1;
                 continue;
@@ -5485,6 +5763,7 @@ async fn process_json_downloads(
             if let Some(digest_str) = digest_opt {
                 if let Some((algo, hex_hash)) = parse_digest_field(digest_str) {
                     if !algo.eq_ignore_ascii_case("sha256") {
+                        let _ = first_exit_code.get_or_insert(EXIT_CHECKSUM);
                         eprintln!(
                             "Failed: {}",
                             PermanentError::JsonHashUnsupportedAlgo(algo.to_string())
@@ -5493,6 +5772,7 @@ async fn process_json_downloads(
                         continue;
                     }
                     if hex_hash.len() != 64 || !hex_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                        let _ = first_exit_code.get_or_insert(EXIT_CHECKSUM);
                         eprintln!(
                             "Failed: {}",
                             PermanentError::JsonHashInvalidFormat {
@@ -5505,6 +5785,7 @@ async fn process_json_downloads(
                     }
                     Some(hex_hash.to_lowercase())
                 } else {
+                    let _ = first_exit_code.get_or_insert(EXIT_CHECKSUM);
                     eprintln!(
                         "Failed: {}",
                         PermanentError::JsonHashInvalidFormat {
@@ -5516,6 +5797,7 @@ async fn process_json_downloads(
                     continue;
                 }
             } else {
+                let _ = first_exit_code.get_or_insert(EXIT_CHECKSUM);
                 eprintln!("Failed: {}", PermanentError::JsonHashMissing(entry.url.clone()));
                 failed_count += 1;
                 continue;
@@ -5534,7 +5816,7 @@ async fn process_json_downloads(
     }
 
     if args.max_concurrent > 1 && jobs.len() > 1 {
-        failed_count += run_batch_parallel(
+        let (failed, batch_code) = run_batch_parallel(
             jobs,
             args.max_concurrent,
             args.max_concurrent_per_domain,
@@ -5545,6 +5827,12 @@ async fn process_json_downloads(
             netrc,
         )
         .await;
+        if failed > 0 {
+            if let Some(code) = batch_code {
+                let _ = first_exit_code.get_or_insert(code);
+            }
+            failed_count += failed;
+        }
     } else {
         for job in &jobs {
             if !args.quiet {
@@ -5568,6 +5856,7 @@ async fn process_json_downloads(
             )
             .await
             {
+                let _ = first_exit_code.get_or_insert_with(|| classify_exit_code(&e));
                 eprintln!("Failed to download {}: {e:#}", job.url);
                 failed_count += 1;
             }
@@ -5577,7 +5866,9 @@ async fn process_json_downloads(
     if failed_count == 0 {
         Ok(())
     } else {
-        Err(PermanentError::JsonDownloadsFailed { failed: failed_count, total }.into())
+        let err: anyhow::Error =
+            PermanentError::JsonDownloadsFailed { failed: failed_count, total }.into();
+        Err(with_exit_code(first_exit_code.unwrap_or(1), err))
     }
 }
 
@@ -5944,7 +6235,9 @@ async fn download_file(
 
             let request = apply_request_auth(request, args, url, netrc, send_auth, false);
 
-            request.send().await.context("Failed to send GET request")?
+            request.send().await.map_err(|e| {
+                wrap_send_err(is_env_proxy_configured(url, args), e, "Failed to send GET request")
+            })?
         };
 
         let status = current_response.status();
@@ -6444,7 +6737,7 @@ async fn download_to_temp(
     // so early `?` returns always clear CURRENT_TEMP_PATH automatically.
     let std_file =
         open_temp_file_safely(&temp_path, args, actual_start_byte, force_truncate, dir_cache)
-            .context("Failed to open temp file")?;
+            .map_err(|e| with_exit_code(EXIT_FILE_WRITE, e.context("Failed to open temp file")))?;
 
     let pinned_dir = get_cached_dir(dir_cache, safe_parent(&temp_path))
         .and_then(cap_std::fs::Dir::try_clone)
@@ -6477,7 +6770,7 @@ async fn download_to_temp(
     match async_file.sync_all().await {
         Ok(()) => {},
         Err(e) if is_sync_ignorable(&e) => {},
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(with_exit_code(EXIT_FILE_WRITE, e)),
     }
 
     if let Some(mtime) = server_mtime {
@@ -6503,7 +6796,8 @@ async fn download_to_temp(
         return Err(e);
     }
 
-    let move_result = perform_atomic_move(&temp_path, output_path, args, dir_cache);
+    let move_result = perform_atomic_move(&temp_path, output_path, args, dir_cache)
+        .map_err(|e| with_exit_code(EXIT_FILE_WRITE, e));
     drop(_temp_guard);
 
     match move_result {
@@ -6568,10 +6862,10 @@ async fn download_direct(
                         dir_cache,
                     ) {
                         Ok((f, _)) => (f, truncated),
-                        Err(e) => return Err(e),
+                        Err(e) => return Err(with_exit_code(EXIT_FILE_WRITE, e)),
                     }
                 } else {
-                    return Err(e);
+                    return Err(with_exit_code(EXIT_FILE_WRITE, e));
                 }
             },
         };
@@ -6589,7 +6883,7 @@ async fn download_direct(
     match file.sync_all().await {
         Ok(()) => {},
         Err(e) if is_sync_ignorable(&e) => {},
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(with_exit_code(EXIT_FILE_WRITE, e)),
     }
 
     // Apply server timestamp via futimens on the still-open fd, after fsync.
@@ -6720,7 +7014,7 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
                         pipe_closed = true;
                         break;
                     }
-                    return Err(e.into());
+                    return Err(with_exit_code(EXIT_FILE_WRITE, e));
                 }
 
                 bytes_written += chunk_len;
@@ -6760,7 +7054,7 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
     if let Err(e) = writer.flush().await
         && !(is_stdout_dest && e.kind() == std::io::ErrorKind::BrokenPipe)
     {
-        return Err(e.into());
+        return Err(with_exit_code(EXIT_FILE_WRITE, e));
     }
 
     // End-of-stream length check: a natural EOF must have delivered exactly
@@ -6818,8 +7112,9 @@ async fn main() -> ExitCode {
             match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
+                    let code = classify_exit_code(&e);
                     eprintln!("Error: {e:#}");
-                    ExitCode::FAILURE
+                    ExitCode::from(code)
                 }
             }
         },

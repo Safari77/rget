@@ -4006,3 +4006,173 @@ async fn test_parallel_downloads_per_domain_limit_ignores_ports() {
     h1.abort();
     h2.abort();
 }
+
+#[test]
+fn test_classify_exit_codes() {
+    // 2: CLI / config / URL / netrc errors
+    let cli_err: anyhow::Error = PermanentError::InvalidArguments("bad".to_string()).into();
+    assert_eq!(classify_exit_code(&cli_err), EXIT_CLI_OR_CONFIG);
+    assert_eq!(classify_exit_code(&cli_err), 2);
+    let netrc_err: anyhow::Error = PermanentError::NetrcError("bad".to_string()).into();
+    assert_eq!(classify_exit_code(&netrc_err), 2);
+    let url_err: anyhow::Error = PermanentError::InsecureUrl("http://a".to_string()).into();
+    assert_eq!(classify_exit_code(&url_err), 2);
+
+    // 5: proxy DNS vs 6: destination host DNS
+    let proxy_dns: anyhow::Error =
+        ProxyRequestError(anyhow::anyhow!("dns error: failed to lookup address information"))
+            .into();
+    assert_eq!(classify_exit_code(&proxy_dns), EXIT_PROXY_DNS);
+    assert_eq!(classify_exit_code(&proxy_dns), 5);
+    let host_dns: anyhow::Error =
+        anyhow::anyhow!("dns error: failed to lookup address information");
+    assert_eq!(classify_exit_code(&host_dns), EXIT_HOST_DNS);
+    assert_eq!(classify_exit_code(&host_dns), 6);
+    let no_safe_ip: anyhow::Error =
+        PermanentError::NoSafePublicIp("example.com".to_string()).into();
+    assert_eq!(classify_exit_code(&no_safe_ip), 6);
+
+    // 7: connect error (both direct and via proxy)
+    let connect_err = anyhow::anyhow!("connection refused");
+    assert_eq!(classify_exit_code(&connect_err), EXIT_CONNECT);
+    assert_eq!(classify_exit_code(&connect_err), 7);
+    let proxy_connect: anyhow::Error =
+        ProxyRequestError(anyhow::anyhow!("connection refused")).into();
+    assert_eq!(classify_exit_code(&proxy_connect), 7);
+
+    // 28: timeout (stalled and slow-drip)
+    let stalled: anyhow::Error = ReadTimeout::Stalled { secs: 10 }.into();
+    assert_eq!(classify_exit_code(&stalled), EXIT_TIMEOUT);
+    assert_eq!(classify_exit_code(&stalled), 28);
+    let drip: anyhow::Error =
+        ReadTimeout::SlowDrip { received: 10, required: 100, window: Duration::from_secs(42) }
+            .into();
+    assert_eq!(classify_exit_code(&drip), 28);
+
+    // 35: TLS handshake vs 60: TLS cert verify
+    let cert_err: anyhow::Error =
+        rustls::Error::InvalidCertificate(rustls::CertificateError::Expired).into();
+    assert_eq!(classify_exit_code(&cert_err), EXIT_TLS_CERT_VERIFY);
+    assert_eq!(classify_exit_code(&cert_err), 60);
+    let ca_err: anyhow::Error = PermanentError::CaFileError("bad ca".to_string()).into();
+    assert_eq!(classify_exit_code(&ca_err), 60);
+    let hs_err: anyhow::Error = rustls::Error::NoApplicationProtocol.into();
+    assert_eq!(classify_exit_code(&hs_err), EXIT_TLS_HANDSHAKE);
+    assert_eq!(classify_exit_code(&hs_err), 35);
+    let cert_key_err: anyhow::Error = PermanentError::ClientCertError("bad key".to_string()).into();
+    assert_eq!(classify_exit_code(&cert_key_err), 35);
+
+    // 22: auth failure (401, 407) vs 40: 4xx vs 50: 5xx
+    let e401: anyhow::Error = PermanentError::HttpClientError(401).into();
+    assert_eq!(classify_exit_code(&e401), EXIT_AUTH);
+    assert_eq!(classify_exit_code(&e401), 22);
+    let e407: anyhow::Error = PermanentError::HttpClientError(407).into();
+    assert_eq!(classify_exit_code(&e407), 22);
+    let e403: anyhow::Error = PermanentError::HttpClientError(403).into();
+    assert_eq!(classify_exit_code(&e403), EXIT_HTTP_4XX);
+    assert_eq!(classify_exit_code(&e403), 40);
+    let e404: anyhow::Error = PermanentError::HttpClientError(404).into();
+    assert_eq!(classify_exit_code(&e404), 40);
+    let e503: anyhow::Error = PermanentError::HttpClientError(503).into();
+    assert_eq!(classify_exit_code(&e503), EXIT_HTTP_5XX);
+    assert_eq!(classify_exit_code(&e503), 50);
+
+    // 23: local file write error & 26: local file read error
+    let write_err =
+        with_exit_code(EXIT_FILE_WRITE, std::io::Error::from_raw_os_error(libc::ENOSPC));
+    assert_eq!(classify_exit_code(&write_err), EXIT_FILE_WRITE);
+    assert_eq!(classify_exit_code(&write_err), 23);
+    let exists_err: anyhow::Error = PermanentError::FileAlreadyExists(PathBuf::from("a")).into();
+    assert_eq!(classify_exit_code(&exists_err), 23);
+    let read_err = with_exit_code(EXIT_FILE_READ, std::io::Error::from_raw_os_error(libc::ENOENT));
+    assert_eq!(classify_exit_code(&read_err), EXIT_FILE_READ);
+    assert_eq!(classify_exit_code(&read_err), 26);
+
+    // 30: checksum failure
+    let hash_err: anyhow::Error = PermanentError::JsonHashMismatch {
+        file: "a.bin".to_string(),
+        expected: "00".to_string(),
+        actual: "ff".to_string(),
+    }
+    .into();
+    assert_eq!(classify_exit_code(&hash_err), EXIT_CHECKSUM);
+    assert_eq!(classify_exit_code(&hash_err), 30);
+    let missing_hash: anyhow::Error =
+        PermanentError::JsonHashMissing("https://a".to_string()).into();
+    assert_eq!(classify_exit_code(&missing_hash), 30);
+
+    // Wrapped PermanentError still preserves is_permanent_error semantics
+    let wrapped_404 = with_exit_code(EXIT_HTTP_4XX, PermanentError::HttpClientError(404));
+    assert!(is_permanent_error(&wrapped_404));
+    let wrapped_503 = with_exit_code(EXIT_HTTP_5XX, PermanentError::HttpClientError(503));
+    assert!(!is_permanent_error(&wrapped_503));
+
+    // Unclassified error falls back to 1
+    assert_eq!(classify_exit_code(&anyhow::anyhow!("unexpected failure")), 1);
+}
+
+#[tokio::test]
+async fn test_run_with_args_preserves_exit_codes() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let mut buf = [0u8; 4096];
+            let Ok(n) = sock.read(&mut buf).await else { continue };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+            let resp = match path {
+                "/401" => {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                },
+                "/404" => {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                },
+                "/503" => {
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                },
+                _ => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut hsts = HstsMap::new();
+
+    for (path, expected_code) in [("/401", 22u8), ("/404", 40u8), ("/503", 50u8)] {
+        let mut args = make_args();
+        args.insecure = true;
+        args.no_proxy = true;
+        args.disable_hsts = true;
+        args.retries = 1;
+        args.output_dir = Some(dir.path().to_str().unwrap().to_string());
+        args.urls = vec![format!("http://127.0.0.1:{port}{path}")];
+        let err = run_with_args(args, &mut hsts).await.expect_err("expected HTTP error");
+        assert_eq!(classify_exit_code(&err), expected_code, "wrong exit code for {path}");
+    }
+
+    // Invalid URL -> 2
+    let mut args = make_args();
+    args.urls = vec!["not a valid url".to_string()];
+    let err = run_with_args(args, &mut hsts).await.expect_err("expected URL parse error");
+    assert_eq!(classify_exit_code(&err), 2);
+
+    // Missing input file -> 26
+    let mut args = make_args();
+    args.input_file = Some(dir.path().join("missing-urls.txt").to_str().unwrap().to_string());
+    args.urls = vec![];
+    let err = run_with_args(args, &mut hsts).await.expect_err("expected input file error");
+    assert_eq!(classify_exit_code(&err), 26);
+
+    server.abort();
+}
