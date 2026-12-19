@@ -449,6 +449,8 @@ fn test_json_argument_validation_scenarios() {
         cert: None,
         key: None,
         cafile: None,
+        tls12: false,
+        tls13: false,
         force_tty_write: false,
         hsts_file: None,
         no_hsts_update: true,

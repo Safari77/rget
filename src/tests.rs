@@ -38,6 +38,8 @@ fn make_args() -> Args {
         cert: None,
         key: None,
         cafile: None,
+        tls12: false,
+        tls13: false,
         force_tty_write: false,
         newer: false,
         no_if_modified_since: false,
@@ -2525,6 +2527,15 @@ fn make_test_server_config(
     key_pem: &str,
     client_ca_pem: Option<&str>,
 ) -> Arc<rustls::ServerConfig> {
+    make_test_server_config_with_versions(cert_pem, key_pem, client_ca_pem, None)
+}
+
+fn make_test_server_config_with_versions(
+    cert_pem: &str,
+    key_pem: &str,
+    client_ca_pem: Option<&str>,
+    protocol_versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
+) -> Arc<rustls::ServerConfig> {
     use rustls::pki_types::pem::PemObject;
     ensure_crypto_provider();
 
@@ -2532,6 +2543,15 @@ fn make_test_server_config(
         .collect::<std::result::Result<_, _>>()
         .unwrap();
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+
+    let server_builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider));
+    let server_builder = if let Some(versions) = protocol_versions {
+        server_builder.with_protocol_versions(versions)
+    } else {
+        server_builder.with_safe_default_protocol_versions()
+    }
+    .unwrap();
 
     let builder = if let Some(ca_pem) = client_ca_pem {
         let ca_certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(ca_pem.as_bytes())
@@ -2539,11 +2559,15 @@ fn make_test_server_config(
             .unwrap();
         let mut root_store = rustls::RootCertStore::empty();
         root_store.add_parsable_certificates(ca_certs);
-        let verifier =
-            rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store)).build().unwrap();
-        rustls::ServerConfig::builder().with_client_cert_verifier(verifier)
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            provider,
+        )
+        .build()
+        .unwrap();
+        server_builder.with_client_cert_verifier(verifier)
     } else {
-        rustls::ServerConfig::builder().with_no_client_auth()
+        server_builder.with_no_client_auth()
     };
 
     Arc::new(builder.with_single_cert(certs, key).unwrap())
@@ -2756,4 +2780,103 @@ fn test_cafile_error_cases_and_partial_bundle() {
     let srv_a = make_test_server_config(TEST_SRV_A_CERT_PEM, TEST_SRV_A_KEY_PEM, None);
     run_in_memory_tls_handshake(client_config, srv_a, "server-a.test")
         .expect("valid cert in mixed bundle should still be loaded");
+}
+
+#[test]
+fn test_tls_version_cli_parsing() {
+    let default_args =
+        Args::try_parse_from(["rget", "https://server-a.test/file.bin"]).expect("default parse");
+    assert!(!default_args.tls12);
+    assert!(!default_args.tls13);
+
+    let tls12_args = Args::try_parse_from(["rget", "--tls12", "https://server-a.test/file.bin"])
+        .expect("--tls12 should parse");
+    assert!(tls12_args.tls12);
+    assert!(!tls12_args.tls13);
+
+    let tls13_args = Args::try_parse_from(["rget", "--tls13", "https://server-a.test/file.bin"])
+        .expect("--tls13 should parse");
+    assert!(!tls13_args.tls12);
+    assert!(tls13_args.tls13);
+
+    Args::try_parse_from(["rget", "--tls12", "--tls13", "https://server-a.test/file.bin"])
+        .expect_err("--tls12 and --tls13 must conflict");
+}
+
+#[test]
+fn test_tls12_and_tls13_protocol_enforcement() {
+    ensure_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_a_path = dir.path().join("ca_a.pem");
+    std::fs::write(&ca_a_path, TEST_CA_A_PEM).unwrap();
+
+    let srv_tls12 = make_test_server_config_with_versions(
+        TEST_SRV_A_CERT_PEM,
+        TEST_SRV_A_KEY_PEM,
+        None,
+        Some(&[&rustls::version::TLS12]),
+    );
+    let srv_tls13 = make_test_server_config_with_versions(
+        TEST_SRV_A_CERT_PEM,
+        TEST_SRV_A_KEY_PEM,
+        None,
+        Some(&[&rustls::version::TLS13]),
+    );
+
+    let mut args = make_args();
+    args.cafile = Some(ca_a_path.to_str().unwrap().to_string());
+
+    // Default accepts both TLS 1.2 and TLS 1.3 servers
+    let default_cfg = Arc::new(build_tls_config(&args).unwrap().expect("TLS config expected"));
+    run_in_memory_tls_handshake(default_cfg.clone(), srv_tls12.clone(), "server-a.test")
+        .expect("default config should negotiate TLS 1.2");
+    run_in_memory_tls_handshake(default_cfg, srv_tls13.clone(), "server-a.test")
+        .expect("default config should negotiate TLS 1.3");
+
+    // --tls12 accepts only TLS 1.2
+    args.tls12 = true;
+    args.tls13 = false;
+    let tls12_cfg = Arc::new(build_tls_config(&args).unwrap().expect("TLS config expected"));
+    run_in_memory_tls_handshake(tls12_cfg.clone(), srv_tls12.clone(), "server-a.test")
+        .expect("--tls12 should connect to TLS 1.2 server");
+    run_in_memory_tls_handshake(tls12_cfg, srv_tls13.clone(), "server-a.test")
+        .expect_err("--tls12 must reject TLS 1.3-only server");
+
+    // --tls13 accepts only TLS 1.3
+    args.tls12 = false;
+    args.tls13 = true;
+    let tls13_cfg = Arc::new(build_tls_config(&args).unwrap().expect("TLS config expected"));
+    run_in_memory_tls_handshake(tls13_cfg.clone(), srv_tls13, "server-a.test")
+        .expect("--tls13 should connect to TLS 1.3 server");
+    run_in_memory_tls_handshake(tls13_cfg, srv_tls12, "server-a.test")
+        .expect_err("--tls13 must reject TLS 1.2-only server");
+
+    // Both flags set programmatically returns an error
+    args.tls12 = true;
+    args.tls13 = true;
+    build_tls_config(&args).expect_err("setting both tls12 and tls13 must fail");
+
+    // --insecure mode builds cleanly with --tls12 and --tls13
+    args.insecure = true;
+    args.tls12 = true;
+    args.tls13 = false;
+    build_client(&args, None, &None).expect("--insecure --tls12 client should build");
+    args.tls12 = false;
+    args.tls13 = true;
+    build_client(&args, None, &None).expect("--insecure --tls13 client should build");
+    args.tls12 = true;
+    args.tls13 = true;
+    build_client(&args, None, &None).expect_err("--insecure with both flags must fail");
+}
+
+#[test]
+fn test_tls_version_with_default_verifier() {
+    ensure_crypto_provider();
+    let mut args = make_args();
+    args.tls12 = true;
+    build_tls_config(&args).expect("default verifier should build with --tls12");
+
+    args.tls12 = false;
+    args.tls13 = true;
+    build_tls_config(&args).expect("default verifier should build with --tls13");
 }

@@ -18,6 +18,7 @@
 //! - Windows Reserved Filename protection
 //! - Mutual TLS (mTLS) support via --cert and --key
 //! - Custom CA certificate bundle support via --cafile
+//! - TLS protocol version selection via --tls12 and --tls13
 //! - HSTS Persistence to enforce HTTPS for known hosts
 //! - End-of-stream Content-Length verification (truncated download detection)
 //! - Hash verification (--json-verify-hash) always writes via temp file + atomic rename
@@ -877,6 +878,14 @@ struct Args {
     #[arg(long = "cafile", help = "CA certificate file (PEM) to verify peer certificates")]
     cafile: Option<String>,
 
+    /// Use only TLS 1.2 when connecting
+    #[arg(long = "tls12", conflicts_with = "tls13", help = "Use only TLS 1.2 when connecting")]
+    tls12: bool,
+
+    /// Use only TLS 1.3 when connecting
+    #[arg(long = "tls13", conflicts_with = "tls12", help = "Use only TLS 1.3 when connecting")]
+    tls13: bool,
+
     /// Force writing to terminal even for binary or unknown content types
     #[arg(
         long = "force-tty-write",
@@ -1321,6 +1330,15 @@ fn load_ca_root_store(path: &str, quiet: bool, debug: bool) -> Result<rustls::Ro
 /// Build the TLS `ClientConfig` once per invocation.
 /// Returns None in --insecure mode (no rustls config needed).
 fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
+    if args.tls12 && args.tls13 {
+        bail!("--tls12 and --tls13 cannot be used together");
+    }
+
+    if args.debug && (args.tls12 || args.tls13) {
+        let ver = if args.tls12 { "TLS 1.2" } else { "TLS 1.3" };
+        eprintln!("[DEBUG] Restricting TLS protocol version to {ver}");
+    }
+
     if args.insecure {
         if args.debug && args.cafile.is_some() {
             eprintln!(
@@ -1330,15 +1348,29 @@ fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
         return Ok(None);
     }
 
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let make_builder = || -> Result<_> {
+        let builder = ClientConfig::builder_with_provider(Arc::clone(&provider));
+        let builder = if args.tls12 {
+            builder.with_protocol_versions(&[&rustls::version::TLS12])
+        } else if args.tls13 {
+            builder.with_protocol_versions(&[&rustls::version::TLS13])
+        } else {
+            builder.with_safe_default_protocol_versions()
+        }
+        .context("Failed to configure TLS protocol versions")?;
+        Ok(builder)
+    };
+
     let tls_builder = if let Some(ref cafile_path) = args.cafile {
         let root_store = load_ca_root_store(cafile_path, args.quiet, args.debug)?;
-        ClientConfig::builder().with_root_certificates(root_store)
+        make_builder()?.with_root_certificates(root_store)
     } else {
         // Try platform verifier, fallback to WebPKI roots if failed.
         // On Android, we explicitly skip platform verifier to avoid panics in CLI environments (missing JNI).
         #[cfg(not(target_os = "android"))]
         {
-            match ClientConfig::builder().with_platform_verifier() {
+            match make_builder()?.with_platform_verifier() {
                 Ok(builder) => builder,
                 Err(e) => {
                     if args.debug || args.verbose {
@@ -1348,7 +1380,7 @@ fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
                     }
                     let mut root_store = rustls::RootCertStore::empty();
                     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                    ClientConfig::builder().with_root_certificates(root_store)
+                    make_builder()?.with_root_certificates(root_store)
                 },
             }
         }
@@ -1362,7 +1394,7 @@ fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
             }
             let mut root_store = rustls::RootCertStore::empty();
             root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            ClientConfig::builder().with_root_certificates(root_store)
+            make_builder()?.with_root_certificates(root_store)
         }
     };
 
@@ -1442,6 +1474,21 @@ fn build_client(
 
     if args.insecure {
         builder = builder.danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true);
+
+        match (args.tls12, args.tls13) {
+            (true, true) => bail!("--tls12 and --tls13 cannot be used together"),
+            (true, false) => {
+                builder = builder
+                    .min_tls_version(reqwest::tls::Version::TLS_1_2)
+                    .max_tls_version(reqwest::tls::Version::TLS_1_2);
+            },
+            (false, true) => {
+                builder = builder
+                    .min_tls_version(reqwest::tls::Version::TLS_1_3)
+                    .max_tls_version(reqwest::tls::Version::TLS_1_3);
+            },
+            (false, false) => {},
+        }
 
         if let (Some(cert_path), Some(key_path)) = (&args.cert, &args.key) {
             if args.debug {

@@ -51,6 +51,8 @@ fn make_test_args() -> Args {
         cert: None,
         key: None,
         cafile: None,
+        tls12: false,
+        tls13: false,
         force_tty_write: false,
     }
 }
