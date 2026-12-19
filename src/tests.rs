@@ -9,6 +9,9 @@ fn make_args() -> Args {
         output_dir: None,
         insecure: false,
         no_proxy: false,
+        max_redirects: MAX_REDIRECTS,
+        no_redirect: false,
+        same_host_redirect: false,
         ipv4_only: false,
         ipv6_only: false,
         doh: false,
@@ -3035,4 +3038,227 @@ async fn test_http_version_alpn_and_client_build() {
         args.http3 = h3;
         build_client(&args, None, &None).expect("--insecure client should build");
     }
+}
+
+#[test]
+fn test_redirect_cli_parsing() {
+    let default_args =
+        Args::try_parse_from(["rget", "https://example.com/a"]).expect("default parse");
+    assert_eq!(default_args.max_redirects, MAX_REDIRECTS);
+    assert!(!default_args.no_redirect);
+    assert!(!default_args.same_host_redirect);
+
+    let max_args = Args::try_parse_from(["rget", "--max-redirects", "5", "https://example.com/a"])
+        .expect("--max-redirects should parse");
+    assert_eq!(max_args.max_redirects, 5);
+
+    let zero_args = Args::try_parse_from(["rget", "--max-redirects", "0", "https://example.com/a"])
+        .expect("--max-redirects 0 should parse");
+    assert_eq!(zero_args.max_redirects, 0);
+
+    let no_redir = Args::try_parse_from([
+        "rget",
+        "--no-redirect",
+        "--same-host-redirect",
+        "https://example.com/a",
+    ])
+    .expect("--no-redirect and --same-host-redirect should parse");
+    assert!(no_redir.no_redirect);
+    assert!(no_redir.same_host_redirect);
+
+    Args::try_parse_from([
+        "rget",
+        "--max-redirects",
+        "3",
+        "--no-redirect",
+        "https://example.com/a",
+    ])
+    .expect_err("--max-redirects and --no-redirect must conflict");
+}
+
+#[test]
+fn test_validate_redirect_policies() {
+    let origin = Url::parse("https://example.com/start").unwrap();
+    let scope = CredentialScope::from_url(&origin);
+    let same_host = Url::parse("https://example.com/next").unwrap();
+    let other_host = Url::parse("https://cdn.example.com/next").unwrap();
+    let other_port = Url::parse("https://example.com:8443/next").unwrap();
+    let downgrade = Url::parse("http://example.com/next").unwrap();
+
+    // --no-redirect rejects even same-host redirects
+    let mut args = make_args();
+    args.no_redirect = true;
+    let err = validate_redirect(&args, 302, &origin, &same_host, scope.as_ref(), 0).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::RedirectDisallowed { status: 302, .. })
+    ));
+    assert!(is_permanent_error(&err));
+
+    // --max-redirects enforces exact hop cap (including 0)
+    args.no_redirect = false;
+    args.max_redirects = 0;
+    let err = validate_redirect(&args, 302, &origin, &same_host, scope.as_ref(), 0).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::TooManyRedirects(0))
+    ));
+    assert!(is_permanent_error(&err));
+
+    args.max_redirects = 2;
+    validate_redirect(&args, 302, &origin, &same_host, scope.as_ref(), 1).unwrap();
+    let err = validate_redirect(&args, 302, &origin, &same_host, scope.as_ref(), 2).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::TooManyRedirects(2))
+    ));
+
+    // --same-host-redirect allows same host/port and http:80->https:443 upgrade, blocks others
+    args.max_redirects = MAX_REDIRECTS;
+    args.same_host_redirect = true;
+    validate_redirect(&args, 302, &origin, &same_host, scope.as_ref(), 0).unwrap();
+
+    for blocked in [&other_host, &other_port, &downgrade] {
+        let err = validate_redirect(&args, 302, &origin, blocked, scope.as_ref(), 0).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<PermanentError>(),
+                Some(PermanentError::CrossHostRedirect { status: 302, .. })
+            ),
+            "expected CrossHostRedirect for {blocked}"
+        );
+        assert!(is_permanent_error(&err));
+    }
+
+    let http_origin = Url::parse("http://example.com/start").unwrap();
+    let http_scope = CredentialScope::from_url(&http_origin);
+    let https_upgrade = Url::parse("https://example.com/start").unwrap();
+    validate_redirect(&args, 301, &http_origin, &https_upgrade, http_scope.as_ref(), 0)
+        .expect("http:80 -> https:443 on same host should be allowed");
+}
+
+#[tokio::test]
+async fn test_resolve_redirect_flags_end_to_end() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let mut buf = [0u8; 4096];
+            let Ok(n) = sock.read(&mut buf).await else { continue };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+            let resp = match path {
+                "/hop1" => {
+                    "HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                },
+                "/hop2" => {
+                    "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                },
+                "/cross" => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:{port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                "/final" => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n".to_string(),
+                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let base_args = |max_redirects, no_redirect, same_host_redirect| {
+        let mut a = make_args();
+        a.insecure = true;
+        a.no_proxy = true;
+        a.disable_hsts = true;
+        a.max_redirects = max_redirects;
+        a.no_redirect = no_redirect;
+        a.same_host_redirect = same_host_redirect;
+        a
+    };
+
+    let mut hsts = HstsMap::new();
+    let mut cache = HashMap::new();
+    let mut rl = RateLimitTracker::default();
+
+    // --max-redirects 2 follows hop1 -> hop2 -> final
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/hop1")).unwrap();
+    let a = base_args(2, false, false);
+    let resolved =
+        resolve_final_url_and_client(url.clone(), &a, &mut cache, &mut hsts, &None, None, &mut rl)
+            .await
+            .expect("2 redirects should succeed");
+    assert_eq!(resolved.final_url.path(), "/final");
+
+    // --max-redirects 1 stops at hop2 with TooManyRedirects(1)
+    cache.clear();
+    let a = base_args(1, false, false);
+    let err =
+        resolve_final_url_and_client(url.clone(), &a, &mut cache, &mut hsts, &None, None, &mut rl)
+            .await
+            .err()
+            .expect("1 redirect cap should fail");
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::TooManyRedirects(1))
+    ));
+
+    // --max-redirects 0 allows non-redirect /final, rejects /hop1
+    cache.clear();
+    let a = base_args(0, false, false);
+    let final_url = Url::parse(&format!("http://127.0.0.1:{port}/final")).unwrap();
+    let resolved =
+        resolve_final_url_and_client(final_url, &a, &mut cache, &mut hsts, &None, None, &mut rl)
+            .await
+            .expect("--max-redirects 0 must still allow direct 200");
+    assert_eq!(resolved.final_url.path(), "/final");
+
+    let err =
+        resolve_final_url_and_client(url.clone(), &a, &mut cache, &mut hsts, &None, None, &mut rl)
+            .await
+            .err()
+            .expect("--max-redirects 0 must reject 302");
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::TooManyRedirects(0))
+    ));
+
+    // --no-redirect rejects /hop1 with RedirectDisallowed
+    cache.clear();
+    let a = base_args(MAX_REDIRECTS, true, false);
+    let err = resolve_final_url_and_client(url, &a, &mut cache, &mut hsts, &None, None, &mut rl)
+        .await
+        .err()
+        .expect("--no-redirect must reject 302");
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::RedirectDisallowed { status: 302, .. })
+    ));
+
+    // --same-host-redirect blocks /cross to 127.0.0.2
+    cache.clear();
+    let cross_url = Url::parse(&format!("http://127.0.0.1:{port}/cross")).unwrap();
+    let a = base_args(MAX_REDIRECTS, false, true);
+    let err =
+        resolve_final_url_and_client(cross_url, &a, &mut cache, &mut hsts, &None, None, &mut rl)
+            .await
+            .err()
+            .expect("--same-host-redirect must block cross-host redirect");
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::CrossHostRedirect { status: 302, .. })
+    ));
+
+    server.abort();
 }

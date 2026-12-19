@@ -10,7 +10,7 @@
 //! - IPv4/IPv6 enforcement (-4 / -6)
 //! - Content-Disposition header parsing with charset support (RFC 5987, RFC 6266)
 //! - Connection reuse when downloading multiple files
-//! - Redirect handling (Location header on 3xx responses)
+//! - Redirect handling (Location header on 3xx responses, --max-redirects, --no-redirect, --same-host-redirect)
 //! - Atomic file writing with --temp flag, renameat2 `RENAME_NOREPLACE` support
 //!   - Deterministic temp filenames generated with SHAKE256
 //! - Resume support with --continue flag (works with --temp too)
@@ -319,6 +319,8 @@ pub enum PermanentError {
 
     // Server misbehavior (won't change on retry)
     TooManyRedirects(usize),
+    RedirectDisallowed { status: u16, location: String },
+    CrossHostRedirect { status: u16, from: String, to: String },
     ContentRangeMismatch { requested: u64, received: u64 },
     RedirectWithoutLocation(u16),
     RedirectOnGet { status: u16, location: String },
@@ -433,6 +435,21 @@ impl std::fmt::Display for PermanentError {
             },
             Self::TooManyRedirects(max) => {
                 write!(f, "Too many redirects (maximum: {max})")
+            },
+            Self::RedirectDisallowed { status, location } => {
+                write!(
+                    f,
+                    "Redirect ({status}) not followed (--no-redirect). Target: {}",
+                    terminal_safe(location)
+                )
+            },
+            Self::CrossHostRedirect { status, from, to } => {
+                write!(
+                    f,
+                    "Cross-host redirect ({status}) blocked by --same-host-redirect: {} -> {}",
+                    terminal_safe(from),
+                    terminal_safe(to)
+                )
             },
             Self::ContentRangeMismatch { requested, received } => {
                 write!(
@@ -741,6 +758,30 @@ struct Args {
     /// Disable system proxy detection
     #[arg(long = "no-proxy", help = "Disable system proxy and use direct connection")]
     no_proxy: bool,
+
+    /// Maximum number of redirects to follow (default: 20, 0 disables redirects)
+    #[arg(
+        long = "max-redirects",
+        default_value_t = MAX_REDIRECTS,
+        conflicts_with = "no_redirect",
+        help = "Maximum number of redirects to follow (0 disables redirects)"
+    )]
+    max_redirects: usize,
+
+    /// Do not follow HTTP redirects
+    #[arg(
+        long = "no-redirect",
+        conflicts_with = "max_redirects",
+        help = "Do not follow HTTP redirects"
+    )]
+    no_redirect: bool,
+
+    /// Only follow redirects to the same host and port (blocks HTTPS-to-HTTP downgrades)
+    #[arg(
+        long = "same-host-redirect",
+        help = "Only follow redirects to the same host and port (no HTTPS->HTTP downgrade)"
+    )]
+    same_host_redirect: bool,
 
     /// Resolve name to IPv4 address
     #[arg(
@@ -1751,6 +1792,33 @@ fn load_key(path: &str) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
         .map_err(|e| anyhow::anyhow!("Invalid or missing private key in '{path}': {e}"))
 }
 
+fn validate_redirect(
+    args: &Args,
+    status: u16,
+    current_url: &Url,
+    next_url: &Url,
+    redirect_scope: Option<&CredentialScope>,
+    redirect_count: usize,
+) -> Result<()> {
+    if args.no_redirect {
+        return Err(
+            PermanentError::RedirectDisallowed { status, location: next_url.to_string() }.into()
+        );
+    }
+    if redirect_count >= args.max_redirects {
+        return Err(PermanentError::TooManyRedirects(args.max_redirects).into());
+    }
+    if args.same_host_redirect && !redirect_scope.is_some_and(|scope| scope.allows(next_url)) {
+        return Err(PermanentError::CrossHostRedirect {
+            status,
+            from: current_url.to_string(),
+            to: next_url.to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 async fn resolve_final_url_and_client(
     initial_url: Url,
     args: &Args,
@@ -1760,15 +1828,12 @@ async fn resolve_final_url_and_client(
     cred_scope: Option<&CredentialScope>,
     rl_tracker: &mut RateLimitTracker,
 ) -> Result<ResolvedTarget> {
+    let redirect_scope = CredentialScope::from_url(&initial_url);
     let mut current_url = initial_url;
     let mut redirect_count = 0;
 
     loop {
         try_hsts_upgrade(&mut current_url, hsts_db, args)?;
-
-        if redirect_count >= MAX_REDIRECTS {
-            return Err(PermanentError::TooManyRedirects(MAX_REDIRECTS).into());
-        }
 
         validate_url(&current_url, args.insecure)?;
         if args.http3 && current_url.scheme() != "https" {
@@ -1931,6 +1996,14 @@ async fn resolve_final_url_and_client(
             let location_str = location.to_str().context("Invalid Location header")?;
             let next_url =
                 current_url.join(location_str).context("Failed to resolve redirect URL")?;
+            validate_redirect(
+                args,
+                status.as_u16(),
+                &current_url,
+                &next_url,
+                redirect_scope.as_ref(),
+                redirect_count,
+            )?;
             if args.verbose {
                 eprintln!("   Redirecting to: {next_url}");
             }
