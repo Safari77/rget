@@ -31,6 +31,8 @@ fn make_args() -> Args {
         input_file: None,
         password: None,
         user: None,
+        netrc: false,
+        netrc_file: None,
         referer: None,
         user_agent: None,
         insecure_owner: false,
@@ -3195,20 +3197,36 @@ async fn test_resolve_redirect_flags_end_to_end() {
     // --max-redirects 2 follows hop1 -> hop2 -> final
     let url = Url::parse(&format!("http://127.0.0.1:{port}/hop1")).unwrap();
     let a = base_args(2, false, false);
-    let resolved =
-        resolve_final_url_and_client(url.clone(), &a, &mut cache, &mut hsts, &None, None, &mut rl)
-            .await
-            .expect("2 redirects should succeed");
+    let resolved = resolve_final_url_and_client(
+        url.clone(),
+        &a,
+        &mut cache,
+        &mut hsts,
+        &None,
+        None,
+        None,
+        &mut rl,
+    )
+    .await
+    .expect("2 redirects should succeed");
     assert_eq!(resolved.final_url.path(), "/final");
 
     // --max-redirects 1 stops at hop2 with TooManyRedirects(1)
     cache.clear();
     let a = base_args(1, false, false);
-    let err =
-        resolve_final_url_and_client(url.clone(), &a, &mut cache, &mut hsts, &None, None, &mut rl)
-            .await
-            .err()
-            .expect("1 redirect cap should fail");
+    let err = resolve_final_url_and_client(
+        url.clone(),
+        &a,
+        &mut cache,
+        &mut hsts,
+        &None,
+        None,
+        None,
+        &mut rl,
+    )
+    .await
+    .err()
+    .expect("1 redirect cap should fail");
     assert!(matches!(
         err.downcast_ref::<PermanentError>(),
         Some(PermanentError::TooManyRedirects(1))
@@ -3218,17 +3236,26 @@ async fn test_resolve_redirect_flags_end_to_end() {
     cache.clear();
     let a = base_args(0, false, false);
     let final_url = Url::parse(&format!("http://127.0.0.1:{port}/final")).unwrap();
-    let resolved =
-        resolve_final_url_and_client(final_url, &a, &mut cache, &mut hsts, &None, None, &mut rl)
-            .await
-            .expect("--max-redirects 0 must still allow direct 200");
+    let resolved = resolve_final_url_and_client(
+        final_url, &a, &mut cache, &mut hsts, &None, None, None, &mut rl,
+    )
+    .await
+    .expect("--max-redirects 0 must still allow direct 200");
     assert_eq!(resolved.final_url.path(), "/final");
 
-    let err =
-        resolve_final_url_and_client(url.clone(), &a, &mut cache, &mut hsts, &None, None, &mut rl)
-            .await
-            .err()
-            .expect("--max-redirects 0 must reject 302");
+    let err = resolve_final_url_and_client(
+        url.clone(),
+        &a,
+        &mut cache,
+        &mut hsts,
+        &None,
+        None,
+        None,
+        &mut rl,
+    )
+    .await
+    .err()
+    .expect("--max-redirects 0 must reject 302");
     assert!(matches!(
         err.downcast_ref::<PermanentError>(),
         Some(PermanentError::TooManyRedirects(0))
@@ -3237,10 +3264,11 @@ async fn test_resolve_redirect_flags_end_to_end() {
     // --no-redirect rejects /hop1 with RedirectDisallowed
     cache.clear();
     let a = base_args(MAX_REDIRECTS, true, false);
-    let err = resolve_final_url_and_client(url, &a, &mut cache, &mut hsts, &None, None, &mut rl)
-        .await
-        .err()
-        .expect("--no-redirect must reject 302");
+    let err =
+        resolve_final_url_and_client(url, &a, &mut cache, &mut hsts, &None, None, None, &mut rl)
+            .await
+            .err()
+            .expect("--no-redirect must reject 302");
     assert!(matches!(
         err.downcast_ref::<PermanentError>(),
         Some(PermanentError::RedirectDisallowed { status: 302, .. })
@@ -3250,15 +3278,196 @@ async fn test_resolve_redirect_flags_end_to_end() {
     cache.clear();
     let cross_url = Url::parse(&format!("http://127.0.0.1:{port}/cross")).unwrap();
     let a = base_args(MAX_REDIRECTS, false, true);
-    let err =
-        resolve_final_url_and_client(cross_url, &a, &mut cache, &mut hsts, &None, None, &mut rl)
-            .await
-            .err()
-            .expect("--same-host-redirect must block cross-host redirect");
+    let err = resolve_final_url_and_client(
+        cross_url, &a, &mut cache, &mut hsts, &None, None, None, &mut rl,
+    )
+    .await
+    .err()
+    .expect("--same-host-redirect must block cross-host redirect");
     assert!(matches!(
         err.downcast_ref::<PermanentError>(),
         Some(PermanentError::CrossHostRedirect { status: 302, .. })
     ));
+
+    server.abort();
+}
+
+#[test]
+fn test_netrc_cli_parsing() {
+    let default_args =
+        Args::try_parse_from(["rget", "https://example.com/a"]).expect("default parse");
+    assert!(!default_args.netrc);
+    assert!(default_args.netrc_file.is_none());
+
+    let netrc_args =
+        Args::try_parse_from(["rget", "--netrc", "https://example.com/a"]).expect("--netrc parse");
+    assert!(netrc_args.netrc);
+
+    let file_args =
+        Args::try_parse_from(["rget", "--netrc-file", "/tmp/my.netrc", "https://example.com/a"])
+            .expect("--netrc-file parse");
+    assert_eq!(file_args.netrc_file.as_deref(), Some("/tmp/my.netrc"));
+
+    Args::try_parse_from([
+        "rget",
+        "--netrc",
+        "--netrc-file",
+        "/tmp/my.netrc",
+        "https://example.com/a",
+    ])
+    .expect_err("--netrc and --netrc-file must conflict");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_netrc_loading_permissions_and_auth_resolution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let netrc_path = dir.path().join("netrc");
+    let content = "\
+        machine api.example.com login alice passwd secret_pass\n\
+        machine multi.example.com login bob password bob_pass\n\
+        machine multi.example.com login carol password carol_pass\n\
+        default login def_u password def_p\n";
+    std::fs::write(&netrc_path, content).unwrap();
+
+    // Overly permissive mode must be rejected
+    std::fs::set_permissions(&netrc_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = load_netrc_from_path(&netrc_path, false).unwrap_err();
+    assert!(matches!(err.downcast_ref::<PermanentError>(), Some(PermanentError::NetrcError(_))));
+    assert!(is_permanent_error(&err));
+
+    // Symlink must be rejected
+    let link_path = dir.path().join("netrc-link");
+    std::os::unix::fs::symlink(&netrc_path, &link_path).unwrap();
+    std::fs::set_permissions(&netrc_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let err = load_netrc_from_path(&link_path, false).unwrap_err();
+    assert!(matches!(err.downcast_ref::<PermanentError>(), Some(PermanentError::NetrcError(_))));
+
+    // Proper 0600 file loads cleanly, including `passwd` alias
+    let loaded = load_netrc_from_path(&netrc_path, false).expect("0600 netrc should load");
+    let args = make_args();
+
+    let api_url = Url::parse("https://API.EXAMPLE.COM/file").unwrap();
+    assert_eq!(
+        resolve_request_auth(&args, &api_url, Some(&loaded)),
+        Some(("alice", Some("secret_pass")))
+    );
+
+    // URL userinfo selects matching login entry
+    let carol_url = Url::parse("https://carol@multi.example.com/file").unwrap();
+    assert_eq!(
+        resolve_request_auth(&args, &carol_url, Some(&loaded)),
+        Some(("carol", Some("carol_pass")))
+    );
+
+    // Unmatched host falls back to default
+    let other_url = Url::parse("https://other.example.com/file").unwrap();
+    assert_eq!(
+        resolve_request_auth(&args, &other_url, Some(&loaded)),
+        Some(("def_u", Some("def_p")))
+    );
+
+    // Explicit --user/--password overrides netrc
+    let mut cli_args = make_args();
+    cli_args.user = Some("cli_user".to_string());
+    cli_args.password = Some("cli_pass".to_string());
+    assert_eq!(
+        resolve_request_auth(&cli_args, &api_url, Some(&loaded)),
+        Some(("cli_user", Some("cli_pass")))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_netrc_sends_auth_same_host_and_strips_on_redirect() {
+    use std::{os::unix::fs::PermissionsExt, sync::Mutex};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let netrc_path = dir.path().join("netrc");
+    std::fs::write(&netrc_path, "machine 127.0.0.1 login netuser password netpass\n").unwrap();
+    std::fs::set_permissions(&netrc_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let loaded = load_netrc_from_path(&netrc_path, false).unwrap();
+
+    let seen_auth = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let seen_clone = Arc::clone(&seen_auth);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let mut buf = [0u8; 4096];
+            let Ok(n) = sock.read(&mut buf).await else { continue };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            let auth = req.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+            });
+            seen_clone.lock().unwrap().push((path.clone(), auth));
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut args = make_args();
+    args.insecure = true;
+    args.no_proxy = true;
+    args.disable_hsts = true;
+    args.netrc_file = Some(netrc_path.to_str().unwrap().to_string());
+
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/ok")).unwrap();
+    let scope = CredentialScope::from_url(&url);
+    let mut cache = HashMap::new();
+    let mut hsts = HstsMap::new();
+    let mut rl = RateLimitTracker::default();
+    resolve_final_url_and_client(
+        url,
+        &args,
+        &mut cache,
+        &mut hsts,
+        &None,
+        scope.as_ref(),
+        Some(&loaded),
+        &mut rl,
+    )
+    .await
+    .expect("same-host request with netrc should succeed");
+
+    let recorded = seen_auth.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "/ok");
+    // Base64("netuser:netpass") == "bmV0dXNlcjpuZXRwYXNz"
+    assert_eq!(recorded[0].1.as_deref(), Some("Basic bmV0dXNlcjpuZXRwYXNz"));
+
+    // Cross-host check: apply_request_auth must omit Authorization when allowed == false
+    let client = Client::new();
+    let req_denied = apply_request_auth(
+        client.get("http://other.example.com/"),
+        &args,
+        &Url::parse("http://other.example.com/").unwrap(),
+        Some(&loaded),
+        false,
+        false,
+    )
+    .build()
+    .unwrap();
+    assert!(!req_denied.headers().contains_key(AUTHORIZATION));
 
     server.abort();
 }

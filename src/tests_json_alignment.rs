@@ -446,6 +446,8 @@ fn test_json_argument_validation_scenarios() {
         input_file: None,
         user: None,
         password: None,
+        netrc: false,
+        netrc_file: None,
         content_on_error: false,
         insecure_owner: false,
         filemode: None,

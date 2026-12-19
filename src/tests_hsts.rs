@@ -31,6 +31,8 @@ fn make_test_args() -> Args {
         input_file: None,
         password: None,
         user: None,
+        netrc: false,
+        netrc_file: None,
         referer: None,
         user_agent: None,
         insecure_owner: false,

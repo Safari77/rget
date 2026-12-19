@@ -20,6 +20,7 @@
 //! - Custom CA certificate bundle support via --cafile
 //! - TLS protocol version selection via --tls12 and --tls13
 //! - HTTP/1.1, HTTP/2, and HTTP/3 support (--http1.1, --http2, --http3)
+//! - .netrc credential lookup via --netrc and --netrc-file
 //! - HSTS Persistence to enforce HTTPS for known hosts
 //! - End-of-stream Content-Length verification (truncated download detection)
 //! - Hash verification (--json-verify-hash) always writes via temp file + atomic rename
@@ -93,6 +94,7 @@ use crate::{
 };
 
 mod content_disposition;
+mod netrc;
 mod ratelimit;
 
 static DNS_RESOLVER: LazyLock<TokioResolver> = LazyLock::new(|| {
@@ -348,6 +350,9 @@ pub enum PermanentError {
     // --cafile
     CaFileError(String),
 
+    // --netrc / --netrc-file
+    NetrcError(String),
+
     // Stdout safety
     BinaryToTerminal(Option<String>),
 
@@ -509,6 +514,9 @@ impl std::fmt::Display for PermanentError {
             },
             Self::CaFileError(msg) => {
                 write!(f, "CA certificate file error: {msg}")
+            },
+            Self::NetrcError(msg) => {
+                write!(f, "netrc error: {msg}")
             },
             Self::BinaryToTerminal(ct) => {
                 if let Some(ct) = ct {
@@ -895,6 +903,14 @@ struct Args {
     /// Specify password for HTTP authentication
     #[arg(long = "password", help = "Specify password for HTTP authentication")]
     password: Option<String>,
+
+    /// Read HTTP credentials from ~/.netrc
+    #[arg(long = "netrc", help = "Read HTTP credentials from ~/.netrc")]
+    netrc: bool,
+
+    /// Read HTTP credentials from a specific netrc file
+    #[arg(long = "netrc-file", conflicts_with = "netrc", help = "Path to netrc credentials file")]
+    netrc_file: Option<String>,
 
     /// Output content even if server returns error (e.g. 404, 500)
     #[arg(long = "content-on-error", help = "Output content even if server returns error")]
@@ -1694,6 +1710,148 @@ fn parse_custom_headers(args: &Args, warn: bool) -> (HeaderMap, HeaderMap) {
     (plain, sensitive)
 }
 
+/// Resolve the default netrc path (`~/.netrc` on Unix, `%USERPROFILE%\_netrc` on Windows).
+fn default_netrc_path() -> Result<PathBuf> {
+    let home = dirs::home_dir().ok_or_else(|| {
+        PermanentError::NetrcError("Could not determine home directory for --netrc".to_string())
+    })?;
+    #[cfg(windows)]
+    let filename = "_netrc";
+    #[cfg(not(windows))]
+    let filename = ".netrc";
+    Ok(home.join(filename))
+}
+
+/// Load and validate a netrc file when `--netrc` or `--netrc-file` is passed.
+/// On Unix, opens with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, refuses
+/// non-regular files, and rejects group or world permissions (`mode & 0o077 != 0`).
+fn load_netrc_from_path(path: &Path, debug: bool) -> Result<netrc::Netrc> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let fd = open(path, flags, Mode::empty()).map_err(|e| {
+            PermanentError::NetrcError(format!("Failed to open '{}': {e}", path.display()))
+        })?;
+        let stat = fstat(&fd).map_err(|e| {
+            PermanentError::NetrcError(format!("Failed to stat '{}': {e}", path.display()))
+        })?;
+
+        // Ensure it is a regular file (not a directory, FIFO, or device)
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(PermanentError::NetrcError(format!(
+                "'{}': netrc must be a regular file",
+                path.display()
+            ))
+            .into());
+        }
+
+        // Ensure no group or world permissions are set (equivalent to checking 0077 mask)
+        if (stat.st_mode & 0o077) != 0 {
+            let mode = stat.st_mode & 0o777;
+            return Err(PermanentError::NetrcError(format!(
+                "'{}': netrc permissions are too open ({mode:04o}; expected 0600 or 0400)",
+                path.display()
+            ))
+            .into());
+        }
+
+        std::fs::File::from(fd)
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let file = std::fs::File::open(path).map_err(|e| {
+            PermanentError::NetrcError(format!("Failed to open '{}': {e}", path.display()))
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            PermanentError::NetrcError(format!("Failed to stat '{}': {e}", path.display()))
+        })?;
+        if !meta.is_file() {
+            return Err(PermanentError::NetrcError(format!(
+                "'{}': netrc must be a regular file",
+                path.display()
+            ))
+            .into());
+        }
+        file
+    };
+
+    let parsed = netrc::Parser::new()
+        .allow_passwd_alias(true)
+        .parse_reader(file)
+        .map_err(|e| PermanentError::NetrcError(format!("{}: {e}", path.display())))?;
+
+    if debug {
+        eprintln!(
+            "[DEBUG] Loaded {} netrc entry/entries from '{}'",
+            parsed.entries().len(),
+            path.display()
+        );
+    }
+
+    Ok(parsed)
+}
+
+fn load_netrc(args: &Args) -> Result<Option<netrc::Netrc>> {
+    let path = if let Some(ref p) = args.netrc_file {
+        PathBuf::from(p)
+    } else if args.netrc {
+        default_netrc_path()?
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(load_netrc_from_path(&path, args.debug)?))
+}
+
+fn resolve_request_auth<'a>(
+    args: &'a Args,
+    url: &Url,
+    netrc: Option<&'a netrc::Netrc>,
+) -> Option<(&'a str, Option<&'a str>)> {
+    if let Some(ref u) = args.user {
+        return Some((u.as_str(), args.password.as_deref()));
+    }
+    let netrc = netrc?;
+    let host = normalize_host(url.host_str()?);
+    let userinfo = url.username();
+    let decoded_user;
+    let creds = if !userinfo.is_empty() {
+        decoded_user = percent_decode_str(userinfo);
+        netrc.lookup_for_login(&host, &decoded_user)
+    } else {
+        netrc.lookup(&host)
+    }?;
+    Some((creds.login, Some(creds.password)))
+}
+
+/// Attach Basic Auth (`--user`/`--password` or `--netrc`/`--netrc-file`) and
+/// credential-bearing `--header` values (`Authorization`, `Cookie`,
+/// `Proxy-Authorization`) to one request, only when `allowed` (see
+/// `CredentialScope`).
+fn apply_request_auth(
+    mut request: reqwest::RequestBuilder,
+    args: &Args,
+    url: &Url,
+    netrc: Option<&netrc::Netrc>,
+    allowed: bool,
+    log_denied: bool,
+) -> reqwest::RequestBuilder {
+    let auth = resolve_request_auth(args, url, netrc);
+    if let Some((user, pass)) = auth {
+        if allowed {
+            request = request.basic_auth(user, pass);
+        } else if log_denied && args.verbose {
+            eprintln!(
+                "   Not sending credentials to '{}' (not the host of the URL you supplied, or scheme downgraded from https)",
+                url.host_str().unwrap_or("<none>")
+            );
+        }
+    }
+    with_sensitive_headers(request, args, allowed, auth.is_some())
+}
+
 /// Attach the user's credential-bearing --header values (Authorization, Cookie,
 /// Proxy-Authorization) to one request, but only when `allowed` (the target is
 /// the host the user named, see `CredentialScope`).
@@ -1701,13 +1859,14 @@ fn with_sensitive_headers(
     request: reqwest::RequestBuilder,
     args: &Args,
     allowed: bool,
+    has_basic_auth: bool,
 ) -> reqwest::RequestBuilder {
     if !allowed {
         return request;
     }
     let (_, mut sensitive) = parse_custom_headers(args, false);
-    if args.user.is_some() {
-        // --user's basic auth takes precedence over a --header Authorization
+    if has_basic_auth {
+        // Basic auth (--user or --netrc) takes precedence over a --header Authorization
         sensitive.remove(AUTHORIZATION);
     }
     if sensitive.is_empty() { request } else { request.headers(sensitive) }
@@ -1826,6 +1985,7 @@ async fn resolve_final_url_and_client(
     hsts_db: &mut HstsMap,
     tls_config: &Option<ClientConfig>,
     cred_scope: Option<&CredentialScope>,
+    netrc: Option<&netrc::Netrc>,
     rl_tracker: &mut RateLimitTracker,
 ) -> Result<ResolvedTarget> {
     let redirect_scope = CredentialScope::from_url(&initial_url);
@@ -1906,18 +2066,14 @@ async fn resolve_final_url_and_client(
 
         let same_host = cred_scope.is_some_and(|scope| scope.allows(&current_url));
 
-        let mut request = apply_http_version(client.head(current_url.clone()), args);
-        if let Some(ref u) = args.user {
-            if same_host {
-                request = request.basic_auth(u, args.password.as_deref());
-            } else if args.verbose {
-                eprintln!(
-                    "   Not sending credentials to '{}' (not the host of the URL you supplied, or scheme downgraded from https)",
-                    current_url.host_str().unwrap_or("<none>")
-                );
-            }
-        }
-        request = with_sensitive_headers(request, args, same_host);
+        let request = apply_request_auth(
+            apply_http_version(client.head(current_url.clone()), args),
+            args,
+            &current_url,
+            netrc,
+            same_host,
+            true,
+        );
 
         let mut used_range_probe = false;
         let mut response = request.send().await.context("Failed to send HEAD request")?;
@@ -1940,16 +2096,17 @@ async fn resolve_final_url_and_client(
                 );
             }
             rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
-            let mut get_request = apply_http_version(
-                client.get(current_url.clone()).header(RANGE, "bytes=0-0"),
+            let get_request = apply_request_auth(
+                apply_http_version(
+                    client.get(current_url.clone()).header(RANGE, "bytes=0-0"),
+                    args,
+                ),
                 args,
+                &current_url,
+                netrc,
+                same_host,
+                false,
             );
-            if let Some(ref u) = args.user
-                && same_host
-            {
-                get_request = get_request.basic_auth(u, args.password.as_deref());
-            }
-            get_request = with_sensitive_headers(get_request, args, same_host);
             response = get_request.send().await.context("Failed to send GET request")?;
             rl_tracker.record_response(
                 &current_url,
@@ -2239,6 +2396,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
     }
 
     let tls_config = build_tls_config(&args)?;
+    let netrc = load_netrc(&args)?;
 
     for url_str in &urls {
         let url = match Url::parse(url_str) {
@@ -2270,6 +2428,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                         hsts_db,
                         &tls_config,
                         cred_scope.as_ref(),
+                        netrc.as_ref(),
                         &mut rl_tracker,
                     )
                     .await?;
@@ -2287,6 +2446,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                         &mut dir_cache,
                         &tls_config,
                         cred_scope.as_ref(),
+                        netrc.as_ref(),
                         resolved.same_host,
                         &mut rl_tracker,
                     )
@@ -2351,6 +2511,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                     hsts_db,
                     &tls_config,
                     cred_scope.as_ref(),
+                    netrc.as_ref(),
                     &mut rl_tracker,
                 )
                 .await?;
@@ -2383,6 +2544,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                     &mut resolved_output,
                     &mut dest_touched,
                     resolved.same_host,
+                    netrc.as_ref(),
                     &mut rl_tracker,
                 )
                 .await
@@ -4614,6 +4776,7 @@ async fn fetch_json_body(
     prefetched_get: Option<Response>,
     args: &Args,
     send_auth: bool,
+    netrc: Option<&netrc::Netrc>,
     rl_tracker: &mut RateLimitTracker,
 ) -> Result<String> {
     let response = if let Some(resp) = prefetched_get {
@@ -4621,11 +4784,14 @@ async fn fetch_json_body(
     } else {
         rl_tracker.wait_before_request(url, &Method::GET, args).await;
 
-        let mut request = apply_http_version(client.get(url.clone()), args);
-        if send_auth && let Some(ref u) = args.user {
-            request = request.basic_auth(u, args.password.as_deref());
-        }
-        request = with_sensitive_headers(request, args, send_auth);
+        let request = apply_request_auth(
+            apply_http_version(client.get(url.clone()), args),
+            args,
+            url,
+            netrc,
+            send_auth,
+            false,
+        );
 
         let resp = request.send().await.context("Failed to send GET request for JSON")?;
         let status = resp.status();
@@ -4699,6 +4865,7 @@ async fn process_json_downloads(
     dir_cache: &mut DirCache,
     tls_config: &Option<ClientConfig>,
     cred_scope: Option<&CredentialScope>,
+    netrc: Option<&netrc::Netrc>,
     send_auth: bool,
     rl_tracker: &mut RateLimitTracker,
 ) -> Result<()> {
@@ -4708,7 +4875,8 @@ async fn process_json_downloads(
         eprintln!("Fetching JSON from: {json_url}");
     }
     let body =
-        fetch_json_body(client, json_url, prefetched_get, args, send_auth, rl_tracker).await?;
+        fetch_json_body(client, json_url, prefetched_get, args, send_auth, netrc, rl_tracker)
+            .await?;
 
     if args.debug {
         eprintln!("[DEBUG] JSON response body length: {} bytes", body.len());
@@ -4950,6 +5118,7 @@ async fn process_json_downloads(
                     hsts_db,
                     tls_config,
                     cred_scope,
+                    netrc,
                     rl_tracker,
                 )
                 .await?;
@@ -4984,6 +5153,7 @@ async fn process_json_downloads(
                     &mut resolved_output,
                     &mut dest_touched,
                     resolved.same_host,
+                    netrc,
                     rl_tracker,
                 )
                 .await
@@ -5172,6 +5342,7 @@ async fn download_file(
     resolved_output: &mut Option<PinnedOutput>,
     dest_touched: &mut bool,
     send_auth: bool,
+    netrc: Option<&netrc::Netrc>,
     rl_tracker: &mut RateLimitTracker,
 ) -> Result<()> {
     let output_pinned = resolved_output.is_some();
@@ -5355,10 +5526,7 @@ async fn download_file(
                 ims_sent = true;
             }
 
-            if send_auth && let Some(ref u) = args.user {
-                request = request.basic_auth(u, args.password.as_deref());
-            }
-            request = with_sensitive_headers(request, args, send_auth);
+            let request = apply_request_auth(request, args, url, netrc, send_auth, false);
 
             request.send().await.context("Failed to send GET request")?
         };
