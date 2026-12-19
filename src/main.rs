@@ -22,6 +22,7 @@
 //! - HTTP/1.1, HTTP/2, and HTTP/3 support (--http1.1, --http2, --http3)
 //! - .netrc credential lookup via --netrc and --netrc-file
 //! - In-memory ETag / If-None-Match / If-Range validation for mid-download changes
+//! - Slow-drip transfer detection via configurable --min-speed (BYTES/WINDOW)
 //! - HSTS Persistence to enforce HTTPS for known hosts
 //! - End-of-stream Content-Length verification (truncated download detection)
 //! - Hash verification (--json-verify-hash) always writes via temp file + atomic rename
@@ -748,6 +749,92 @@ impl reqwest::dns::Resolve for DohReqwestResolver {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlowDripRule {
+    min_bytes: u64,
+    window: Duration,
+}
+
+impl std::fmt::Display for SlowDripRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}B/{:?}", self.min_bytes, self.window)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ReadTimeout {
+    #[error("Timed out waiting for data ({secs}s)")]
+    Stalled { secs: u64 },
+    #[error(
+        "Transfer too slow (slow-drip): received {received} of {required} required bytes within {window:?}"
+    )]
+    SlowDrip { received: u64, required: u64, window: Duration },
+}
+
+fn split_number_and_unit(raw: &str) -> Result<(u64, &str), String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("missing numeric value".to_string());
+    }
+    let split_idx = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num_str, unit_str) = s.split_at(split_idx);
+    if num_str.is_empty() {
+        return Err(format!("expected positive integer in '{s}'"));
+    }
+    let value = num_str.parse::<u64>().map_err(|e| format!("invalid integer '{num_str}': {e}"))?;
+    Ok((value, unit_str.trim()))
+}
+
+fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let (value, unit) = split_number_and_unit(raw)?;
+    if value == 0 {
+        return Err("byte threshold must be greater than 0".to_string());
+    }
+    let multiplier: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" | "byte" | "bytes" => 1,
+        "k" | "kib" => 1024,
+        "kb" => 1000,
+        "m" | "mib" => 1024 * 1024,
+        "mb" => 1000 * 1000,
+        "g" | "gib" => 1024 * 1024 * 1024,
+        "gb" => 1000 * 1000 * 1000,
+        other => return Err(format!("unknown byte unit '{other}'")),
+    };
+    value.checked_mul(multiplier).ok_or_else(|| format!("byte threshold overflows u64: '{raw}'"))
+}
+
+fn parse_window_duration(raw: &str) -> Result<Duration, String> {
+    let (value, unit) = split_number_and_unit(raw)?;
+    if value == 0 {
+        return Err("window duration must be greater than 0".to_string());
+    }
+    match unit.to_ascii_lowercase().as_str() {
+        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
+            Ok(Duration::from_millis(value))
+        },
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => Ok(Duration::from_secs(value)),
+        "m" | "min" | "mins" | "minute" | "minutes" => value
+            .checked_mul(60)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("window duration overflows: '{raw}'")),
+        "h" | "hr" | "hrs" | "hour" | "hours" => value
+            .checked_mul(3600)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("window duration overflows: '{raw}'")),
+        other => Err(format!("unknown duration unit '{other}'")),
+    }
+}
+
+/// Parse a slow-drip rule in `BYTES/WINDOW` form, e.g. `100 KiB/42 seconds`.
+fn parse_min_speed(spec: &str) -> Result<SlowDripRule, String> {
+    let (bytes_part, window_part) = spec.split_once('/').ok_or_else(|| {
+        format!("invalid --min-speed '{spec}' (expected BYTES/WINDOW, e.g. '100 KiB/42s')")
+    })?;
+    let min_bytes = parse_byte_size(bytes_part)?;
+    let window = parse_window_duration(window_part)?;
+    Ok(SlowDripRule { min_bytes, window })
+}
+
 /// Secure file downloader - works like wget
 #[derive(Parser, Debug, Clone)]
 #[command(name = env!("CARGO_PKG_NAME"), author, version = VERSION_MESSAGE, about, long_about = None)]
@@ -885,6 +972,15 @@ struct Args {
     /// Number of retries on connection failure or timeout (default: 1, 0 = infinite)
     #[arg(long = "retries", default_value_t = 1, help = "Number of retries (0 = infinite)")]
     retries: u64,
+
+    /// Abort transfer if fewer than BYTES arrive within WINDOW (e.g. '100 KiB/42s')
+    #[arg(
+        long = "min-speed",
+        value_name = "BYTES/WINDOW",
+        value_parser = parse_min_speed,
+        help = "Abort slow-drip transfers below BYTES per WINDOW (e.g. '100 KiB/42s')"
+    )]
+    min_speed: Option<SlowDripRule>,
 
     /// Identify as agent-string to the HTTP server
     #[arg(short = 'U', long = "user-agent", help = "Identify as agent-string to the HTTP server")]
@@ -6344,6 +6440,13 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
     let sleep_timer = tokio::time::sleep(Duration::from_secs(args.timeout));
     tokio::pin!(sleep_timer);
 
+    // Optional slow-drip window timer: requires `rule.min_bytes` bytes within each `rule.window`.
+    let slow_drip_rule = args.min_speed;
+    let slow_drip_timer =
+        tokio::time::sleep(slow_drip_rule.map_or(Duration::from_secs(1), |r| r.window));
+    tokio::pin!(slow_drip_timer);
+    let mut window_bytes: u64 = 0;
+
     let mut accumulated_bytes: u64 = 0;
     let mut last_update = Instant::now();
     // Set when the consumer closed the pipe on us (`| head`): we stop writing
@@ -6355,7 +6458,15 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
         let chunk_result = tokio::select! {
             res = stream.next() => res,
             () = &mut sleep_timer => {
-                bail!("Timed out waiting for data ({}s)", args.timeout);
+                return Err(ReadTimeout::Stalled { secs: args.timeout }.into());
+            }
+            () = &mut slow_drip_timer, if slow_drip_rule.is_some() => {
+                let rule = slow_drip_rule.expect("slow_drip_rule checked by select guard");
+                return Err(ReadTimeout::SlowDrip {
+                    received: window_bytes,
+                    required: rule.min_bytes,
+                    window: rule.window,
+                }.into());
             }
         };
 
@@ -6383,7 +6494,16 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
 
                 // Reset inactivity timeout on EVERY chunk received,
                 // not just when the UI updates.
-                sleep_timer.as_mut().reset(Instant::now() + Duration::from_secs(args.timeout));
+                let now = Instant::now();
+                sleep_timer.as_mut().reset(now + Duration::from_secs(args.timeout));
+
+                if let Some(rule) = slow_drip_rule {
+                    window_bytes = window_bytes.saturating_add(chunk_len);
+                    if window_bytes >= rule.min_bytes {
+                        window_bytes = 0;
+                        slow_drip_timer.as_mut().reset(now + rule.window);
+                    }
+                }
 
                 // Throttled UI updates
                 if last_update.elapsed().as_millis() > 25 {

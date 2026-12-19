@@ -440,6 +440,7 @@ fn test_json_argument_validation_scenarios() {
         no_private_ips: false,
         timeout: 300,
         retries: 1,
+        min_speed: None,
         user_agent: None,
         header: Vec::new(),
         referer: None,

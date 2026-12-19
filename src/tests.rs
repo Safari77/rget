@@ -23,6 +23,7 @@ fn make_args() -> Args {
         max_size: None,
         no_private_ips: false,
         retries: 1,
+        min_speed: None,
         timeout: 30,
         keep_temp: false,
         debug: false,
@@ -3678,6 +3679,125 @@ async fn test_etag_mid_download_if_none_match_and_restart() {
     assert_eq!(std::fs::read(&file_changed).unwrap(), b"NEWDATA!");
     assert_eq!(expected_etag.as_deref(), Some("\"v2\""));
     assert_eq!(changed_get_count.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}
+
+#[test]
+fn test_parse_min_speed_and_cli() {
+    assert_eq!(
+        parse_min_speed("100 KiB/42 seconds").unwrap(),
+        SlowDripRule { min_bytes: 102_400, window: Duration::from_secs(42) }
+    );
+    assert_eq!(
+        parse_min_speed("100KB/1 min").unwrap(),
+        SlowDripRule { min_bytes: 100_000, window: Duration::from_secs(60) }
+    );
+    assert_eq!(
+        parse_min_speed("1MiB/2h").unwrap(),
+        SlowDripRule { min_bytes: 1_048_576, window: Duration::from_secs(7_200) }
+    );
+    assert_eq!(
+        parse_min_speed("512/10").unwrap(),
+        SlowDripRule { min_bytes: 512, window: Duration::from_secs(10) }
+    );
+    assert_eq!(
+        parse_min_speed("200B/250ms").unwrap(),
+        SlowDripRule { min_bytes: 200, window: Duration::from_millis(250) }
+    );
+
+    for bad in [
+        "",
+        "100KiB",
+        "0KiB/10s",
+        "100KiB/0s",
+        "abc/10s",
+        "100XiB/10s",
+        "100KiB/10y",
+        "99999999999999999GiB/10s",
+    ] {
+        parse_min_speed(bad).expect_err(&format!("expected '{bad}' to be rejected"));
+    }
+
+    let parsed =
+        Args::try_parse_from(["rget", "--min-speed", "100 KiB/42s", "https://example.com/f"])
+            .expect("--min-speed should parse");
+    assert_eq!(
+        parsed.min_speed,
+        Some(SlowDripRule { min_bytes: 102_400, window: Duration::from_secs(42) })
+    );
+}
+
+#[tokio::test]
+async fn test_slow_drip_detection_and_pass() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else { return };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path =
+                    req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                if path == "/drip" {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+                    if sock.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Send 1 byte every 50ms (well below 50 bytes / 180ms)
+                    for _ in 0..10 {
+                        if sock.write_all(b"x").await.is_err() {
+                            return;
+                        }
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                } else {
+                    // /fast delivers 60 bytes right away, pauses 40ms (< 180ms), then delivers 60 more
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 120\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&[b'a'; 60]).await;
+                    sleep(Duration::from_millis(40)).await;
+                    let _ = sock.write_all(&[b'b'; 60]).await;
+                }
+            });
+        }
+    });
+
+    let client = Client::new();
+    let mut args = make_args();
+    args.timeout = 5;
+    args.min_speed = Some(SlowDripRule { min_bytes: 50, window: Duration::from_millis(180) });
+
+    // Slow-drip stream must abort with ReadTimeout::SlowDrip
+    let drip_resp = client.get(format!("http://127.0.0.1:{port}/drip")).send().await.unwrap();
+    let mut sink = tokio::io::sink();
+    let err = write_response_to_file(drip_resp, &mut sink, &args, Some(100), 0, "drip.bin")
+        .await
+        .expect_err("slow-drip stream must time out");
+    assert!(matches!(
+        err.downcast_ref::<ReadTimeout>(),
+        Some(ReadTimeout::SlowDrip { required: 50, .. })
+    ));
+    assert!(!is_permanent_error(&err));
+
+    // Fast stream meeting the window quota must complete cleanly
+    let fast_resp = client.get(format!("http://127.0.0.1:{port}/fast")).send().await.unwrap();
+    let mut out = Vec::new();
+    let written = write_response_to_file(fast_resp, &mut out, &args, Some(120), 0, "fast.bin")
+        .await
+        .expect("fast stream should succeed");
+    assert_eq!(written, 120);
+    assert_eq!(out.len(), 120);
 
     server.abort();
 }

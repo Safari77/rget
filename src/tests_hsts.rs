@@ -23,6 +23,7 @@ fn make_test_args() -> Args {
         max_size: None,
         no_private_ips: false,
         retries: 1,
+        min_speed: None,
         timeout: 30,
         keep_temp: false,
         debug: false,
