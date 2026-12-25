@@ -8,9 +8,34 @@
 //
 // Adapted for local use to fix RFC 6266 precedence issues.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use charset::Charset;
+
+/// Returns `true` if `s` is a non-empty RFC 7230 §3.2.6 / RFC 9110 §5.6.2 `token`.
+pub fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
 
 /// The possible disposition types in a Content-Disposition header.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -89,10 +114,27 @@ fn unquote(inner: &str) -> String {
     out
 }
 
+/// Decode raw HTTP `Content-Disposition` header bytes into a [`String`].
+/// Valid UTF-8 is preserved verbatim; otherwise octets are decoded as ISO-8859-1 so
+/// raw bytes `>= 0x80` in plain `filename` never discard a valid ASCII `filename*`.
+pub fn header_bytes_to_string(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
 pub fn parse_content_disposition(header: &str) -> ParsedContentDisposition {
     let params = parse_param_content(header);
     let disposition = parse_disposition_type(&params.value);
     ParsedContentDisposition { disposition, params: params.params }
+}
+
+/// Parse a `Content-Disposition` header directly from raw wire bytes.
+#[cfg(test)]
+pub fn parse_content_disposition_bytes(header: &[u8]) -> ParsedContentDisposition {
+    let text = header_bytes_to_string(header);
+    parse_content_disposition(&text)
 }
 
 /// Used to store params for content-type and content-disposition
@@ -137,137 +179,164 @@ fn parse_param_content(content: &str) -> ParamContent {
     let mut tokens = split_semicolon_aware(content).into_iter();
     // There must be at least one token produced, even if it's empty.
     let value = tokens.next().unwrap_or("").trim();
-    let mut map: BTreeMap<String, String> = tokens
+    let raw_params: BTreeMap<String, (String, bool)> = tokens
         .filter_map(|kv| {
             kv.find('=').map(|idx| {
                 let key = kv[0..idx].trim().to_lowercase();
                 let raw = kv[idx + 1..].trim();
                 // RFC 7230 §3.2.6: a quoted-string strips outer DQUOTE and
                 // resolves quoted-pair escapes (\X -> X) inside the body.
-                let value = if raw.starts_with('"') && raw.ends_with('"') && raw.len() > 1 {
-                    unquote(&raw[1..raw.len() - 1])
-                } else {
-                    raw.to_string()
-                };
-                (key, value)
+                let is_quoted = raw.starts_with('"') && raw.ends_with('"') && raw.len() > 1;
+                let value =
+                    if is_quoted { unquote(&raw[1..raw.len() - 1]) } else { raw.to_string() };
+                (key, (value, is_quoted))
             })
         })
         .collect();
 
-    // Decode charset encoding, as described in RFC 2184, Section 4.
-    let decode_key_list: Vec<String> =
-        map.keys().filter_map(|k| k.strip_suffix('*')).map(String::from).collect();
+    // Separate plain parameters from extended (`*` / RFC 2231 continuations) so malformed
+    // extended parameters never clobber a valid fallback parameter such as `filename`.
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut ext_single: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let mut continuations: BTreeMap<String, BTreeMap<usize, (String, bool, bool)>> =
+        BTreeMap::new();
 
-    let encodings = compute_parameter_encodings(&map, &decode_key_list);
-
-    for (k, (e, strip)) in encodings {
-        let key = format!("{k}*");
-        // Ensure we remove the extended key whether the charset is recognized or not
-        if let Some(percent_encoded_value) = map.remove(&key) {
-            let encoded_value = if strip {
-                percent_decode(percent_encoded_value.splitn(3, '\'').nth(2).unwrap_or(""))
+    for (key, (val, is_quoted)) in raw_params {
+        if let Some((base, rest)) = key.split_once('*') {
+            if rest.is_empty() {
+                ext_single.insert(base.to_string(), (val, is_quoted));
+            } else if let Some(num_str) = rest.strip_suffix('*')
+                && let Ok(idx) = num_str.parse::<usize>()
+            {
+                continuations
+                    .entry(base.to_string())
+                    .or_default()
+                    .insert(idx, (val, true, is_quoted));
+            } else if let Ok(idx) = rest.parse::<usize>() {
+                continuations
+                    .entry(base.to_string())
+                    .or_default()
+                    .insert(idx, (val, false, is_quoted));
             } else {
-                percent_decode(&percent_encoded_value)
-            };
-
-            let decoded_value =
-                if let Some(charset) = Charset::for_label_no_replacement(e.as_bytes()) {
-                    charset.decode_without_bom_handling(&encoded_value).0.into_owned()
-                } else {
-                    // Fallback: Default to UTF-8 lossy decoding for unrecognized/missing charsets
-                    String::from_utf8_lossy(&encoded_value).into_owned()
-                };
-
-            // This insert will now correctly overwrite existing keys (e.g., 'filename')
-            map.insert(k, decoded_value);
+                map.insert(key, val);
+            }
+        } else {
+            map.insert(key, val);
         }
     }
 
-    // Unwrap parameter value continuations, as described in RFC 2184, Section 3.
-    let unwrap_key_list: Vec<String> =
-        map.keys().filter_map(|k| k.strip_suffix("*0")).map(String::from).collect();
+    // Resolve RFC 2231 parameter value continuations (`param*0`, `param*1`, ..., with
+    // optional RFC 5987 encoding on `*0*` and subsequent `*N*` segments).
+    // Raw bytes across all contiguous segments are concatenated BEFORE charset decoding
+    // so multi-byte sequences split across segments decode cleanly.
+    for (base, parts) in continuations {
+        let Some((first_val, first_ext, first_quoted)) = parts.get(&0) else {
+            continue;
+        };
 
-    for unwrap_key in unwrap_key_list {
-        let mut unwrapped_value = String::new();
-        let mut index = 0;
-        while let Some(wrapped_value_part) = map.remove(&format!("{unwrap_key}*{index}")) {
-            index += 1;
-            unwrapped_value.push_str(&wrapped_value_part);
+        if *first_ext {
+            if *first_quoted {
+                continue;
+            }
+            let Some((charset, first_encoded)) = split_rfc5987_ext_value(first_val) else {
+                continue;
+            };
+            let Some(mut combined_bytes) = percent_decode_strict(first_encoded) else {
+                continue;
+            };
+
+            let mut valid = true;
+            let mut idx = 1usize;
+            while let Some((seg_val, seg_ext, seg_quoted)) = parts.get(&idx) {
+                if *seg_ext {
+                    if *seg_quoted {
+                        valid = false;
+                        break;
+                    }
+                    let Some(bytes) = percent_decode_strict(seg_val) else {
+                        valid = false;
+                        break;
+                    };
+                    combined_bytes.extend_from_slice(&bytes);
+                } else {
+                    combined_bytes.extend_from_slice(seg_val.as_bytes());
+                }
+                idx += 1;
+            }
+
+            if valid {
+                let decoded = charset.decode_without_bom_handling(&combined_bytes).0.into_owned();
+                map.insert(base, decoded);
+            }
+        } else {
+            let mut combined = first_val.clone();
+            let mut idx = 1usize;
+            let mut valid = true;
+            while let Some((seg_val, seg_ext, seg_quoted)) = parts.get(&idx) {
+                if *seg_ext {
+                    // RFC 2231 §4.1 requires charset/language header on section 0 when using
+                    // extended encoding; reject a malformed trailing `*N*` without `*0*`.
+                    let _ = seg_quoted;
+                    valid = false;
+                    break;
+                }
+                combined.push_str(seg_val);
+                idx += 1;
+            }
+            if valid {
+                map.insert(base, combined);
+            }
         }
-        let _old_value = map.insert(unwrap_key, unwrapped_value);
+    }
+
+    // Resolve single RFC 5987 extended parameters (`param*=charset'lang'value`).
+    // Valid `param*` takes precedence over plain `param` (RFC 6266 §4.3); malformed or
+    // unsupported `param*` is ignored so plain `param` survives as fallback.
+    for (base, (val, is_quoted)) in ext_single {
+        if is_quoted {
+            continue;
+        }
+        let Some((charset, encoded)) = split_rfc5987_ext_value(&val) else {
+            continue;
+        };
+        let Some(decoded_bytes) = percent_decode_strict(encoded) else {
+            continue;
+        };
+        let decoded = charset.decode_without_bom_handling(&decoded_bytes).0.into_owned();
+        map.insert(base, decoded);
     }
 
     ParamContent { value: value.into(), params: map }
 }
 
-fn compute_parameter_encodings(
-    map: &BTreeMap<String, String>,
-    decode_key_list: &Vec<String>,
-) -> HashMap<String, (String, bool)> {
-    let mut encodings: HashMap<String, (String, bool)> = HashMap::new();
-    for decode_key in decode_key_list {
-        if let Some(unwrap_key) = decode_key.strip_suffix("*0") {
-            let encoding =
-                map.get(&format!("{decode_key}*")).unwrap().split('\'').next().unwrap_or("");
-            let continuation_prefix = format!("{unwrap_key}*");
-            for continuation_key in decode_key_list {
-                if continuation_key.starts_with(&continuation_prefix) {
-                    encodings.insert(
-                        continuation_key.clone(),
-                        (encoding.to_string(), continuation_key == decode_key),
-                    );
-                }
-            }
-        } else if !encodings.contains_key(decode_key) {
-            let encoding = map
-                .get(&format!("{decode_key}*"))
-                .unwrap()
-                .split('\'')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let old_value = encodings.insert(decode_key.clone(), (encoding, true));
-            assert!(old_value.is_none());
-        }
+/// Split an RFC 5987 `ext-value` (`charset "'" [ language ] "'" value-chars`).
+/// Returns `None` when either `'` delimiter is missing, `charset` is empty, or
+/// `charset` is not a recognized encoding.
+fn split_rfc5987_ext_value(ext_value: &str) -> Option<(Charset, &str)> {
+    let (charset_name, rest) = ext_value.split_once('\'')?;
+    let (_language, encoded) = rest.split_once('\'')?;
+    if charset_name.is_empty() {
+        return None;
     }
-    encodings
+    let charset = Charset::for_label_no_replacement(charset_name.as_bytes())?;
+    Some((charset, encoded))
 }
 
-fn percent_decode(encoded: &str) -> Vec<u8> {
+/// Strict RFC 5987 percent-decoder: every `%` must be followed by two ASCII hex digits.
+fn percent_decode_strict(encoded: &str) -> Option<Vec<u8>> {
     let mut decoded = Vec::with_capacity(encoded.len());
     let mut bytes = encoded.bytes();
-    let mut next = bytes.next();
-    while next.is_some() {
-        let b = next.unwrap();
+    while let Some(b) = bytes.next() {
         if b != b'%' {
             decoded.push(b);
-            next = bytes.next();
             continue;
         }
-
-        let top = match bytes.next() {
-            Some(n) if n.is_ascii_hexdigit() => n,
-            n => {
-                decoded.push(b);
-                next = n;
-                continue;
-            },
-        };
-        let bottom = match bytes.next() {
-            Some(n) if n.is_ascii_hexdigit() => n,
-            n => {
-                decoded.push(b);
-                decoded.push(top);
-                next = n;
-                continue;
-            },
-        };
+        let top = bytes.next().filter(u8::is_ascii_hexdigit)?;
+        let bottom = bytes.next().filter(u8::is_ascii_hexdigit)?;
         let decoded_byte = (hex_to_nybble(top) << 4) | hex_to_nybble(bottom);
         decoded.push(decoded_byte);
-
-        next = bytes.next();
     }
-    decoded
+    Some(decoded)
 }
 
 fn hex_to_nybble(byte: u8) -> u8 {
@@ -675,20 +744,18 @@ mod tests {
 
     #[test]
     fn test_percent_decoding_edge_cases() {
-        // Incomplete percent sequence at end
+        // Incomplete percent sequence in filename* is rejected per RFC 5987
         let header = "attachment; filename*=UTF-8''test%2";
         let dis = parse_content_disposition(header);
-        // Should handle gracefully - the incomplete sequence is preserved
-        assert!(dis.params.contains_key("filename"));
+        assert_eq!(dis.params.get("filename"), None);
     }
 
     #[test]
     fn test_percent_decoding_invalid_hex() {
-        // Invalid hex digits
-        let header = "attachment; filename*=UTF-8''test%GG";
+        // Invalid hex digits in filename* are rejected and fall back to filename
+        let header = r#"attachment; filename="fallback.txt"; filename*=UTF-8''test%GG"#;
         let dis = parse_content_disposition(header);
-        // Should handle gracefully
-        assert!(dis.params.contains_key("filename"));
+        assert_eq!(dis.params.get("filename"), Some(&"fallback.txt".to_string()));
     }
 
     // --------------------------------------------------------------------------
@@ -861,11 +928,45 @@ mod tests {
     #[test]
     fn test_tc2231_attwithfn2231noc() {
         // attachment; filename*=''foo-%c3%a4-%e2%82%ac.html
-        // No charset between the single quotes.
-        // Expected: Previously failed/ignored, now successfully falls back to UTF-8 decoding.
+        // Missing charset violates RFC 5987 §3.2.1 and must be ignored.
         let header = "attachment; filename*=''foo-%c3%a4-%e2%82%ac.html";
         let dis = parse_content_disposition(header);
-        assert_eq!(dis.params.get("filename"), Some(&"foo-ä-€.html".to_string()));
+        assert_eq!(dis.params.get("filename"), None);
+    }
+
+    #[test]
+    fn test_rfc5987_malformed_falls_back_to_filename() {
+        // Missing delimiters, quoted ext-value, and unknown charset must not clobber `filename`.
+        let cases = [
+            r#"attachment; filename="fallback.txt"; filename*=malformed"#,
+            r#"attachment; filename="fallback.txt"; filename*="UTF-8''quoted.txt""#,
+            r#"attachment; filename="fallback.txt"; filename*=NO-SUCH-CHARSET''foo.txt"#,
+            r#"attachment; filename="fallback.txt"; filename*=UTF-8'en'bad%ZZ.txt"#,
+        ];
+        for header in cases {
+            let dis = parse_content_disposition(header);
+            assert_eq!(
+                dis.params.get("filename"),
+                Some(&"fallback.txt".to_string()),
+                "failed for: {header}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rfc2231_continuation_split_multibyte_utf8() {
+        // 'é' is 0xC3 0xA9 split across *0* and *1*
+        let header = "attachment; filename*0*=UTF-8''caf%C3; filename*1*=%A9.txt";
+        let dis = parse_content_disposition(header);
+        assert_eq!(dis.params.get("filename"), Some(&"café.txt".to_string()));
+    }
+
+    #[test]
+    fn test_parse_content_disposition_bytes_raw_latin1_with_filename_star() {
+        let raw = b"attachment; filename=\"caf\xE9.txt\"; filename*=UTF-8''real%20name.txt";
+        let dis = parse_content_disposition_bytes(raw);
+        assert_eq!(dis.disposition, DispositionType::Attachment);
+        assert_eq!(dis.params.get("filename"), Some(&"real name.txt".to_string()));
     }
 
     #[test]

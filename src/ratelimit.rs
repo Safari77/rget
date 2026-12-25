@@ -21,6 +21,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::{self, Write as _},
     hash::{Hash, Hasher},
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -1311,9 +1312,13 @@ impl OriginState {
 
 /// Per-origin `RateLimit` state tracker implementing client behavior from
 /// `draft-ietf-httpapi-ratelimit-headers-12` §4 and §7.
-#[derive(Debug, Default)]
+///
+/// Cloning a [`RateLimitTracker`] shares the underlying per-origin state via an
+/// `Arc<Mutex<_>>` so concurrent download tasks coordinate waits and quota updates
+/// without holding the mutex across async sleeps.
+#[derive(Debug, Default, Clone)]
 pub struct RateLimitTracker {
-    origins: HashMap<OriginKey, OriginState>,
+    origins: Arc<Mutex<HashMap<OriginKey, OriginState>>>,
 }
 
 impl RateLimitTracker {
@@ -1324,30 +1329,34 @@ impl RateLimitTracker {
     }
 
     /// Look up or insert the [`OriginState`] for `key_ref` without allocating on hits.
-    fn origin_state_mut(&mut self, key_ref: OriginKeyRef<'_>, now: Instant) -> &mut OriginState {
-        if !self.origins.contains_key(&key_ref as &dyn OriginKeyView) {
-            if self.origins.len() >= MAX_TRACKED_ORIGINS {
-                for state in self.origins.values_mut() {
+    fn origin_state_mut<'a>(
+        origins: &'a mut HashMap<OriginKey, OriginState>,
+        key_ref: OriginKeyRef<'_>,
+        now: Instant,
+    ) -> &'a mut OriginState {
+        if !origins.contains_key(&key_ref as &dyn OriginKeyView) {
+            if origins.len() >= MAX_TRACKED_ORIGINS {
+                for state in origins.values_mut() {
                     state.prune_expired(now);
                 }
-                if let Some(evict_key) = self
-                    .origins
+                if let Some(evict_key) = origins
                     .iter()
                     .min_by_key(|(_, st)| st.latest_deadline(now))
                     .map(|(k, _)| k.clone())
                 {
-                    self.origins.remove(&evict_key);
+                    origins.remove(&evict_key);
                 }
             }
-            self.origins.insert(key_ref.to_owned_key(), OriginState::default());
+            origins.insert(key_ref.to_owned_key(), OriginState::default());
         }
-        self.origins.get_mut(&key_ref as &dyn OriginKeyView).expect("origin state inserted")
+        origins.get_mut(&key_ref as &dyn OriginKeyView).expect("origin state inserted")
     }
 
     /// Compute the remaining wait duration before sending a `method` request to `url` at `now`.
     fn compute_wait_delay(&self, url: &Url, method: &Method, now: Instant) -> Option<Duration> {
         let key_ref = OriginKeyRef::from_url(url)?;
-        let origin_state = self.origins.get(&key_ref as &dyn OriginKeyView)?;
+        let origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+        let origin_state = origins.get(&key_ref as &dyn OriginKeyView)?;
 
         let mut target = origin_state.next_allowed_origin.filter(|&d| d > now);
         for policy_state in origin_state.policies.values() {
@@ -1424,7 +1433,8 @@ impl RateLimitTracker {
             return None;
         }
 
-        let origin_state = self.origin_state_mut(key_ref, now);
+        let mut origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+        let origin_state = Self::origin_state_mut(&mut origins, key_ref, now);
 
         for p in policies {
             if debug {
@@ -2045,7 +2055,8 @@ mod tests {
         }
 
         let key_ref = OriginKeyRef::from_url(&url).expect("origin key");
-        let origin_state = tracker.origins.get(&key_ref as &dyn OriginKeyView).expect("origin");
+        let origins = tracker.origins.lock().unwrap_or_else(|e| e.into_inner());
+        let origin_state = origins.get(&key_ref as &dyn OriginKeyView).expect("origin");
         let policy_state = origin_state.policies.get("p").expect("policy");
         assert!(policy_state.deadlines.by_partition.len() <= MAX_PARTITIONS_PER_POLICY);
     }

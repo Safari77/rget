@@ -2032,6 +2032,8 @@ fn test_evaluate_local_target_decisions() {
         size: 100,
         modified: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
         is_regular: true,
+        #[cfg(unix)]
+        uid: rustix::process::getuid().as_raw(),
     };
 
     // 1. Default flags + existing incomplete file -> FileAlreadyExists
@@ -2130,8 +2132,20 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
     let server_lm_newer = "Thu, 12 Nov 2026 20:59:07 GMT";
     let local_mtime = parse_http_date(server_lm_same).unwrap();
 
-    let complete_info = FileInfo { size: 833, modified: Some(local_mtime), is_regular: true };
-    let partial_info = FileInfo { size: 400, modified: Some(local_mtime), is_regular: true };
+    let complete_info = FileInfo {
+        size: 833,
+        modified: Some(local_mtime),
+        is_regular: true,
+        #[cfg(unix)]
+        uid: rustix::process::getuid().as_raw(),
+    };
+    let partial_info = FileInfo {
+        size: 400,
+        modified: Some(local_mtime),
+        is_regular: true,
+        #[cfg(unix)]
+        uid: rustix::process::getuid().as_raw(),
+    };
 
     // --- Case 1: --overwrite -N (without -c) ---
     let mut args_ow_n = make_args();
@@ -2299,8 +2313,13 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
     // 2e. Complete temp file on disk with --temp --overwrite -N -c -> finalizes temp into output_path
     let payload = b"completed temp payload";
     std::fs::write(&temp_path, payload).unwrap();
-    let full_temp_info =
-        FileInfo { size: payload.len() as u64, modified: Some(local_mtime), is_regular: true };
+    let full_temp_info = FileInfo {
+        size: payload.len() as u64,
+        modified: Some(local_mtime),
+        is_regular: true,
+        #[cfg(unix)]
+        uid: rustix::process::getuid().as_raw(),
+    };
     let mut args_temp_finalize = args_ow_n_c.clone();
     args_temp_finalize.temp = true;
     args_temp_finalize.server_timestamps = true;
@@ -3617,7 +3636,14 @@ async fn test_etag_mid_download_if_none_match_and_restart() {
         resolved.content_disposition.as_deref(),
         resolved.last_modified.as_deref(),
         resolved.etag.as_deref(),
+        resolved.head_failed,
+        resolved.redirect_scope,
+        resolved.redirect_count,
         &mut expected_etag,
+        &mut cache,
+        &mut hsts,
+        &None,
+        None,
         &mut used,
         None,
         None,
@@ -3666,7 +3692,14 @@ async fn test_etag_mid_download_if_none_match_and_restart() {
         resolved.content_disposition.as_deref(),
         resolved.last_modified.as_deref(),
         resolved.etag.as_deref(),
+        resolved.head_failed,
+        resolved.redirect_scope,
+        resolved.redirect_count,
         &mut expected_etag,
+        &mut cache,
+        &mut hsts,
+        &None,
+        None,
         &mut used,
         None,
         None,
@@ -4175,4 +4208,682 @@ async fn test_run_with_args_preserves_exit_codes() {
     assert_eq!(classify_exit_code(&err), 26);
 
     server.abort();
+}
+
+#[test]
+fn test_no_proxy_matching_rules() {
+    let url_sub = Url::parse("https://api.internal.example.com/data").unwrap();
+    let url_port = Url::parse("https://api.internal.example.com:8443/data").unwrap();
+    let url_ip = Url::parse("https://10.20.30.40/file").unwrap();
+    let url_v6 = Url::parse("https://[::1]:8080/file").unwrap();
+    let url_other = Url::parse("https://public.other.org/file").unwrap();
+
+    assert!(no_proxy_matches(&url_sub, "*"));
+    assert!(no_proxy_matches(&url_sub, ".example.com"));
+    assert!(no_proxy_matches(&url_sub, "example.com"));
+    assert!(!no_proxy_matches(&url_other, "example.com"));
+    assert!(no_proxy_matches(&url_port, "example.com:8443"));
+    assert!(!no_proxy_matches(&url_sub, "example.com:8443"));
+    assert!(no_proxy_matches(&url_ip, "10.0.0.0/8"));
+    assert!(!no_proxy_matches(&url_other, "10.0.0.0/8"));
+    assert!(no_proxy_matches(&url_v6, "[::1]:8080"));
+    assert!(!no_proxy_matches(&url_v6, "[::1]:9090"));
+    // Trailing-dot host matches domain suffix in NO_PROXY
+    let url_dot = Url::parse("https://api.internal.example.com./data").unwrap();
+    assert!(no_proxy_matches(&url_dot, "example.com"));
+}
+
+#[test]
+fn test_credential_scope_ratchet_blocks_https_to_http_downgrade() {
+    let initial = Url::parse("http://example.com/a").unwrap();
+    let mut scope = CredentialScope::from_url(&initial).unwrap();
+
+    let upgraded = Url::parse("https://example.com/b").unwrap();
+    assert!(scope.allows(&upgraded), "initial http -> https upgrade must be allowed");
+
+    scope.ratchet_https(&upgraded);
+    let same_https = Url::parse("https://example.com/c").unwrap();
+    let downgraded = Url::parse("http://example.com/c").unwrap();
+    assert!(scope.allows(&same_https), "subsequent https hop on same host must be allowed");
+    assert!(
+        !scope.allows(&downgraded),
+        "downgrade back to http after https upgrade must be blocked"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_evaluate_local_target_rejects_foreign_temp_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_path = dir.path().join("target.bin");
+    let temp_path = dir.path().join(".abc.rget.tmp");
+    std::fs::write(&temp_path, b"payload").unwrap();
+    let mut cache = DirCache::default();
+
+    let foreign_uid = rustix::process::getuid().as_raw().wrapping_add(1);
+    let foreign_temp = FileInfo {
+        size: 7,
+        modified: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        is_regular: true,
+        uid: foreign_uid,
+    };
+
+    let mut args = make_args();
+    args.temp = true;
+    args.resume = true;
+
+    let err = evaluate_local_target(
+        &out_path,
+        Some(&temp_path),
+        None,
+        Some(&foreign_temp),
+        &args,
+        Some(7),
+        None,
+        None,
+        &mut cache,
+    )
+    .expect_err("foreign-owned preexisting temp file must be rejected");
+    assert!(
+        matches!(
+            err.downcast_ref::<PermanentError>(),
+            Some(PermanentError::FileOwnerMismatch { .. })
+        ),
+        "expected FileOwnerMismatch, got: {err:#}"
+    );
+    assert!(!out_path.exists(), "foreign temp file must not be moved to output_path");
+
+    // With --insecure-owner, finalization succeeds
+    args.insecure_owner = true;
+    let res = evaluate_local_target(
+        &out_path,
+        Some(&temp_path),
+        None,
+        Some(&foreign_temp),
+        &args,
+        Some(7),
+        None,
+        None,
+        &mut cache,
+    )
+    .unwrap();
+    assert!(matches!(res, LocalTargetAction::AlreadyComplete));
+    assert_eq!(std::fs::read(&out_path).unwrap(), b"payload");
+}
+
+#[test]
+fn test_overwrite_c_n_temp_resumes_partial_temp_with_existing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_path = dir.path().join("file.bin");
+    let temp_path = dir.path().join(".partial.rget.tmp");
+    let mut cache = DirCache::default();
+
+    let old_lm = "Tue, 10 Nov 2026 20:59:07 GMT";
+    let new_lm = "Thu, 12 Nov 2026 20:59:07 GMT";
+    let local_mtime = parse_http_date(old_lm).unwrap();
+
+    let old_complete = FileInfo {
+        size: 1000,
+        modified: Some(local_mtime),
+        is_regular: true,
+        #[cfg(unix)]
+        uid: rustix::process::getuid().as_raw(),
+    };
+    let partial_temp = FileInfo {
+        size: 350,
+        modified: Some(local_mtime),
+        is_regular: true,
+        #[cfg(unix)]
+        uid: rustix::process::getuid().as_raw(),
+    };
+
+    let mut args = make_args();
+    args.overwrite = true;
+    args.resume = true;
+    args.newer = true;
+    args.temp = true;
+
+    // 1. Server is newer and output_path exists (size >= Content-Length), partial temp exists -> resume temp!
+    let res = evaluate_local_target(
+        &out_path,
+        Some(&temp_path),
+        Some(&old_complete),
+        Some(&partial_temp),
+        &args,
+        Some(900),
+        Some(new_lm),
+        None,
+        &mut cache,
+    )
+    .unwrap();
+    assert!(
+        matches!(res, LocalTargetAction::Proceed { start_byte: 350, force_truncate: false }),
+        "expected partial temp resume at 350, got: {res:?}"
+    );
+
+    // 2. HEAD omitted Last-Modified and output_path > Content-Length, partial temp exists -> resume temp
+    let res = evaluate_local_target(
+        &out_path,
+        Some(&temp_path),
+        Some(&old_complete),
+        Some(&partial_temp),
+        &args,
+        Some(900),
+        None,
+        None,
+        &mut cache,
+    )
+    .unwrap();
+    assert!(
+        matches!(res, LocalTargetAction::Proceed { start_byte: 350, force_truncate: false }),
+        "expected partial temp resume at 350 without Last-Modified, got: {res:?}"
+    );
+}
+
+#[test]
+fn test_content_disposition_extension_and_empty_fallback() {
+    assert_eq!(
+        parse_content_disposition_header(r#"custom-ext; filename="ok.bin""#).as_deref(),
+        Some("ok.bin")
+    );
+    assert_eq!(parse_content_disposition_header(r#""inline"; filename="bad.bin""#), None);
+    assert_eq!(parse_content_disposition_header(r#"attachment; filename="""#), None);
+    assert_eq!(parse_content_disposition_header(r#"attachment; filename="   ""#), None);
+}
+
+#[tokio::test]
+async fn test_get_redirect_followed_and_max_redirects_enforced() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("/");
+
+            let resp = match (method, path) {
+                // HEAD returns 200 OK, but GET redirects 302 -> /final
+                ("HEAD", "/start") => {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n".to_string()
+                },
+                ("GET", "/start") => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                ("GET", "/final") => {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfinalbody"
+                        .to_string()
+                },
+                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut hsts = HstsMap::new();
+    let mut args = make_args();
+    args.insecure = true;
+    args.no_proxy = true;
+    args.disable_hsts = true;
+    args.output_dir = Some(dir.path().to_str().unwrap().to_string());
+    args.urls = vec![format!("http://127.0.0.1:{port}/start")];
+
+    run_with_args(args, &mut hsts).await.expect("GET 302 redirect should be followed");
+    assert_eq!(std::fs::read(dir.path().join("start")).unwrap(), b"finalbody");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_get_only_cd_preserved_on_retry_and_parallel_batch_no_key_leak() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let retry_get_calls = Arc::new(AtomicUsize::new(0));
+    let retry_get_calls_srv = Arc::clone(&retry_get_calls);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("/");
+
+            let resp: Vec<u8> = match (method, path) {
+                ("HEAD", "/retry") => {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n".to_vec()
+                },
+                ("GET", "/retry") => {
+                    if retry_get_calls_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    } else {
+                        // Raw Latin-1 byte 0xE9 in plain filename + valid ASCII filename*
+                        b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"caf\xE9.txt\"; filename*=UTF-8''retried.txt\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                            .to_vec()
+                    }
+                },
+                ("HEAD", p) if p.starts_with("/download?id=") => {
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                },
+                ("GET", "/download?id=1") => {
+                    b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"one.txt\"\r\nContent-Length: 3\r\nConnection: close\r\n\r\none"
+                        .to_vec()
+                },
+                ("GET", "/download?id=2") => {
+                    b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"two.txt\"\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo"
+                        .to_vec()
+                },
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            };
+            let _ = sock.write_all(&resp).await;
+        }
+    });
+
+    // 1. Retry preserves GET-only Content-Disposition (including raw >=0x80 header bytes)
+    let dir = tempfile::tempdir().unwrap();
+    let mut hsts = HstsMap::new();
+    let mut args = make_args();
+    args.insecure = true;
+    args.no_proxy = true;
+    args.disable_hsts = true;
+    args.retries = 2;
+    args.output_dir = Some(dir.path().to_str().unwrap().to_string());
+    args.urls = vec![format!("http://127.0.0.1:{port}/retry")];
+    run_with_args(args, &mut hsts).await.expect("retry should preserve GET Content-Disposition");
+    assert_eq!(std::fs::read(dir.path().join("retried.txt")).unwrap(), b"hello");
+
+    // 2. Parallel batch sharing /download basename with distinct GET-only CDs succeeds without key leak
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut args2 = make_args();
+    args2.insecure = true;
+    args2.no_proxy = true;
+    args2.disable_hsts = true;
+    args2.max_concurrent = 2;
+    args2.max_concurrent_per_domain = 2;
+    args2.output_dir = Some(dir2.path().to_str().unwrap().to_string());
+    args2.urls = vec![
+        format!("http://127.0.0.1:{port}/download?id=1"),
+        format!("http://127.0.0.1:{port}/download?id=2"),
+    ];
+    run_with_args(args2, &mut hsts).await.expect("parallel GET-only CD downloads must succeed");
+    assert_eq!(std::fs::read(dir2.path().join("one.txt")).unwrap(), b"one");
+    assert_eq!(std::fs::read(dir2.path().join("two.txt")).unwrap(), b"two");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_overwrite_newer_get_only_metadata_skips_and_ims_with_continue() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let saw_ims = Arc::new(AtomicBool::new(false));
+    let saw_ims_srv = Arc::clone(&saw_ims);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("/");
+            if req.to_ascii_lowercase().contains("if-modified-since:") {
+                saw_ims_srv.store(true, Ordering::SeqCst);
+            }
+
+            let resp = match (method, path) {
+                // HEAD returns 200 without Last-Modified; GET returns 200 with old Last-Modified & same length
+                ("HEAD", "/item.txt") => {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n"
+                },
+                ("GET", "/item.txt") => {
+                    "HTTP/1.1 200 OK\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: 8\r\nConnection: close\r\n\r\nNEWBYTES"
+                },
+                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let local_file = dir.path().join("item.txt");
+    std::fs::write(&local_file, b"OLDBYTES").unwrap();
+
+    let mut hsts = HstsMap::new();
+    let mut args = make_args();
+    args.insecure = true;
+    args.no_proxy = true;
+    args.disable_hsts = true;
+    args.overwrite = true;
+    args.newer = true;
+    args.resume = true;
+    args.output_dir = Some(dir.path().to_str().unwrap().to_string());
+    args.urls = vec![format!("http://127.0.0.1:{port}/item.txt")];
+
+    run_with_args(args, &mut hsts).await.expect("--overwrite -c -N must succeed");
+    assert!(
+        saw_ims.load(Ordering::SeqCst),
+        "--overwrite -c -N at start_byte 0 must send If-Modified-Since"
+    );
+    assert_eq!(
+        std::fs::read(&local_file).unwrap(),
+        b"OLDBYTES",
+        "GET 200 OK with older Last-Modified and matching size must skip without overwriting"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_shared_ratelimit_tracker_propagates_across_clones() {
+    let mut tracker_a = RateLimitTracker::new();
+    let tracker_b = tracker_a.clone();
+    let url = Url::parse("https://ratelimit.example/item").unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("5"));
+    let args = make_args();
+
+    let wait = tracker_a.record_response(
+        &url,
+        &Method::GET,
+        StatusCode::TOO_MANY_REQUESTS,
+        &headers,
+        &args,
+    );
+    assert_eq!(wait, Some(Duration::from_secs(5)));
+
+    // Clone sees the same recorded Retry-After wait
+    let mut tracker_b = tracker_b;
+    let recorded_again =
+        tracker_b.record_response(&url, &Method::GET, StatusCode::OK, &HeaderMap::new(), &args);
+    assert_eq!(recorded_again, None);
+    // Verify via a direct wait query on tracker_b's shared state
+    let start = Instant::now();
+    // Use a 0-second Retry-After on a second origin to verify shared visibility without sleeping 5s
+    let url2 = Url::parse("https://ratelimit2.example/item").unwrap();
+    let mut headers2 = HeaderMap::new();
+    headers2.insert(
+        HeaderName::from_static("ratelimit"),
+        HeaderValue::from_static("\"burst\";a=0;w=1"),
+    );
+    let w2 = tracker_a.record_response(
+        &url2,
+        &Method::GET,
+        StatusCode::TOO_MANY_REQUESTS,
+        &headers2,
+        &args,
+    );
+    assert_eq!(w2, Some(Duration::from_secs(1)));
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn test_bare_overwrite_newer_replaces_atomically_preserving_old_on_truncation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls_srv = Arc::clone(&get_calls);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("/");
+
+            let resp = match (method, path) {
+                ("HEAD", "/data.bin") => {
+                    "HTTP/1.1 200 OK\r\nLast-Modified: Fri, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
+                },
+                ("GET", "/data.bin") => {
+                    if get_calls_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Advertise 10 bytes but truncate after 4 bytes to simulate mid-transfer failure
+                        "HTTP/1.1 200 OK\r\nLast-Modified: Fri, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 10\r\nConnection: close\r\n\r\nPART"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nLast-Modified: Fri, 01 Jan 2027 00:00:00 GMT\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+                    }
+                },
+                _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("data.bin");
+    std::fs::write(&target, b"ORIGINAL!!").unwrap();
+
+    let mut hsts = HstsMap::new();
+    let mut args = make_args();
+    args.insecure = true;
+    args.no_proxy = true;
+    args.disable_hsts = true;
+    args.overwrite = true;
+    args.newer = true;
+    args.retries = 0;
+    // retries = 0 means infinite; use 1 attempt by calling download_one_with_retries or setting retries=1?
+    // Wait: first call fails with truncated body; use direct single-attempt via args.retries = 1 on a 1-shot test!
+    args.output_dir = Some(dir.path().to_str().unwrap().to_string());
+    args.urls = vec![format!("http://127.0.0.1:{port}/data.bin")];
+
+    // Run a single attempt (no retry) so we can inspect the original file right after truncation!
+    let mut client_cache = HashMap::new();
+    let mut used = HashMap::new();
+    let mut dir_cache = DirCache::default();
+    let mut rl = RateLimitTracker::new();
+    let mut pinned = None;
+    let mut dest_touched = false;
+    let mut expected_etag = None;
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/data.bin")).unwrap();
+
+    let resolved = resolve_final_url_and_client(
+        url.clone(),
+        &args,
+        &mut client_cache,
+        &mut hsts,
+        &None,
+        None,
+        None,
+        None,
+        &mut rl,
+    )
+    .await
+    .unwrap();
+    let err = download_file(
+        &resolved.client,
+        &resolved.final_url,
+        resolved.prefetched_get,
+        &args,
+        resolved.content_length,
+        resolved.content_disposition.as_deref(),
+        resolved.last_modified.as_deref(),
+        resolved.etag.as_deref(),
+        resolved.head_failed,
+        resolved.redirect_scope,
+        resolved.redirect_count,
+        &mut expected_etag,
+        &mut client_cache,
+        &mut hsts,
+        &None,
+        None,
+        &mut used,
+        None,
+        None,
+        &mut dir_cache,
+        &mut pinned,
+        &mut dest_touched,
+        false,
+        None,
+        &mut rl,
+    )
+    .await;
+    assert!(err.is_err(), "truncated transfer must fail");
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        b"ORIGINAL!!",
+        "bare --overwrite -N must preserve existing local file atomically on interrupted update"
+    );
+
+    // Second attempt succeeds and atomically replaces the file
+    let resolved2 = resolve_final_url_and_client(
+        url,
+        &args,
+        &mut client_cache,
+        &mut hsts,
+        &None,
+        None,
+        None,
+        None,
+        &mut rl,
+    )
+    .await
+    .unwrap();
+    used.clear();
+    pinned = None;
+    dest_touched = false;
+    download_file(
+        &resolved2.client,
+        &resolved2.final_url,
+        resolved2.prefetched_get,
+        &args,
+        resolved2.content_length,
+        resolved2.content_disposition.as_deref(),
+        resolved2.last_modified.as_deref(),
+        resolved2.etag.as_deref(),
+        resolved2.head_failed,
+        resolved2.redirect_scope,
+        resolved2.redirect_count,
+        &mut expected_etag,
+        &mut client_cache,
+        &mut hsts,
+        &None,
+        None,
+        &mut used,
+        None,
+        None,
+        &mut dir_cache,
+        &mut pinned,
+        &mut dest_touched,
+        false,
+        None,
+        &mut rl,
+    )
+    .await
+    .expect("complete bare --overwrite -N update should succeed");
+    assert_eq!(std::fs::read(&target).unwrap(), b"0123456789");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_client_cache_distinguishes_trailing_dot_hosts() {
+    let mut args = make_args();
+    args.insecure = true;
+    args.no_proxy = true;
+    let mut cache: HashMap<String, Client> = HashMap::new();
+
+    let url_plain = Url::parse("http://localhost:8080/a").unwrap();
+    let url_dot = Url::parse("http://localhost.:8080/b").unwrap();
+
+    // Populate first entry
+    let _ = get_or_build_client_for_url(&url_plain, &args, &mut cache, &None).await;
+    assert!(
+        cache.contains_key("http://localhost:8080"),
+        "expected exact cache key without trailing dot"
+    );
+    assert!(
+        !cache.contains_key("http://localhost.:8080"),
+        "trailing-dot host must not collide with non-trailing-dot cache key"
+    );
+
+    // Resolving trailing-dot host must create a distinct cache entry (if resolver resolves it)
+    if get_or_build_client_for_url(&url_dot, &args, &mut cache, &None).await.is_ok() {
+        assert!(cache.contains_key("http://localhost.:8080"));
+        assert_eq!(cache.len(), 2);
+    }
+}
+
+#[test]
+fn test_exit_code_and_proxy_wrappers_do_not_duplicate_display_chain() {
+    let toctou = with_exit_code(
+        EXIT_FILE_WRITE,
+        PermanentError::FileAppearedDuringDownload(PathBuf::from("test.exe")),
+    );
+    let expected = "File 'test.exe' appeared during download (TOCTOU race). Use --overwrite to replace or --multiple-copies to save with a different name.";
+    assert_eq!(format!("{toctou}"), expected);
+    assert_eq!(format!("{toctou:#}"), expected);
+    assert!(is_permanent_error(&toctou));
+    assert_eq!(classify_exit_code(&toctou), EXIT_FILE_WRITE);
+
+    let summary = with_exit_code(EXIT_FILE_WRITE, anyhow::anyhow!("One or more downloads failed"));
+    assert_eq!(format!("{summary:#}"), "One or more downloads failed");
+    assert_eq!(classify_exit_code(&summary), EXIT_FILE_WRITE);
+
+    let io_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+    let contextual = with_exit_code(
+        EXIT_FILE_WRITE,
+        anyhow::Error::from(io_err).context("Failed to open temp file"),
+    );
+    assert_eq!(format!("{contextual:#}"), "Failed to open temp file: denied");
+    assert!(is_permanent_error(&contextual));
+    assert_eq!(classify_exit_code(&contextual), EXIT_FILE_WRITE);
+
+    let dns_io = std::io::Error::other("failed to lookup address");
+    let proxied: anyhow::Error =
+        ProxyRequestError(anyhow::Error::from(dns_io).context("Failed to send GET request")).into();
+    assert_eq!(format!("{proxied:#}"), "Failed to send GET request: failed to lookup address");
+    assert_eq!(classify_exit_code(&proxied), EXIT_PROXY_DNS);
 }

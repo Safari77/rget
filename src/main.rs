@@ -5,13 +5,13 @@
 //! Secure file downloader with wget-like functionality.
 //!
 //! Features:
-//! - Secure by default (HTTPS only with valid certificates), safe file operations
-//! - DNS Rebinding Protection (Resolve-and-Override)
+//! - Secure by default (HTTPS only with valid certificates); safe file operations on Unix (pinned directory handles, `O_EXCL`/`O_NOFOLLOW`/`O_NOCTTY`, device and owner UID checks; Windows omits post-open/netrc checks and Android falls back to non-atomic check-then-rename when `RENAME_NOREPLACE` is unsupported)
+//! - DNS Rebinding Protection (Resolve-and-Override for direct connections; proxy mode delegates target DNS resolution to the configured HTTP proxy)
 //! - IPv4/IPv6 enforcement (-4 / -6)
 //! - Content-Disposition header parsing with charset support (RFC 5987, RFC 6266)
 //! - Connection reuse when downloading multiple files
-//! - Redirect handling (Location header on 3xx responses, --max-redirects, --no-redirect, --same-host-redirect)
-//! - Atomic file writing with --temp flag, renameat2 `RENAME_NOREPLACE` support
+//! - Redirect handling (Location header on 3xx responses for HEAD and GET, --max-redirects, --no-redirect, --same-host-redirect)
+//! - Atomic file writing with --temp flag (and automatically when --overwrite -N replaces an existing file from byte 0), renameat2 `RENAME_NOREPLACE` support
 //!   - Deterministic temp filenames generated with SHAKE256
 //! - Resume support with --continue flag (works with --temp too)
 //! - Safe open flags when creating files (`O_EXCL` `O_NOFOLLOW` `O_NOCTTY`)
@@ -68,7 +68,7 @@ use hickory_resolver::{
     net::runtime::TokioRuntimeProvider,
 };
 use indicatif::{HumanBytes, ProgressBar, ProgressStyle};
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use regex::Regex;
 use reqwest::{
     Client, Identity, Method, Response, StatusCode,
@@ -93,7 +93,9 @@ use tokio_stream::StreamExt;
 use url::Url;
 
 use crate::{
-    content_disposition::{DispositionType, parse_content_disposition},
+    content_disposition::{
+        DispositionType, header_bytes_to_string, is_http_token, parse_content_disposition,
+    },
     ratelimit::{RateLimitTracker, extract_ratelimit_wait, handle_error_response},
 };
 
@@ -273,6 +275,14 @@ struct ResolvedTarget {
     last_modified: Option<String>,
     etag: Option<String>,
     same_host: bool,
+    /// True when the preliminary HEAD request returned a non-405 4xx/5xx error so
+    /// no HEAD metadata was obtained and GET can supply `Content-Disposition`
+    /// or `Last-Modified`/`Content-Length`.
+    head_failed: bool,
+    /// Redirect scope (with HTTPS ratchet applied) carried into GET redirect hops.
+    redirect_scope: Option<CredentialScope>,
+    /// Number of redirects already consumed during HEAD resolution.
+    redirect_count: usize,
     /// Present when a 405 fallback GET ignored `Range: bytes=0-0` and returned a
     /// full `200 OK` body stream — reusing it avoids aborting the socket and
     /// wasting bandwidth.
@@ -335,7 +345,7 @@ impl std::fmt::Display for ExitCodeError {
 
 impl std::error::Error for ExitCodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
+        self.source.source()
     }
 }
 
@@ -350,8 +360,32 @@ impl std::fmt::Display for ProxyRequestError {
 
 impl std::error::Error for ProxyRequestError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref())
+        self.0.source()
     }
+}
+
+/// Collect every error in `err`'s cause chain, expanding transparent wrappers
+/// (`ExitCodeError`, `ProxyRequestError`) so callers can inspect both wrapper
+/// metadata and wrapped error types while `{:#}` formatting prints each cause once.
+fn collect_error_causes<'a>(err: &'a anyhow::Error) -> Vec<&'a (dyn std::error::Error + 'static)> {
+    fn push_from<'a>(err: &'a anyhow::Error, out: &mut Vec<&'a (dyn std::error::Error + 'static)>) {
+        let mut cur: Option<&'a (dyn std::error::Error + 'static)> = Some(err.as_ref());
+        while let Some(cause) = cur {
+            out.push(cause);
+            if let Some(ec) = cause.downcast_ref::<ExitCodeError>() {
+                push_from(&ec.source, out);
+                break;
+            }
+            if let Some(pe) = cause.downcast_ref::<ProxyRequestError>() {
+                push_from(&pe.0, out);
+                break;
+            }
+            cur = cause.source();
+        }
+    }
+    let mut out = Vec::new();
+    push_from(err, &mut out);
+    out
 }
 
 fn with_exit_code(code: u8, err: impl Into<anyhow::Error>) -> anyhow::Error {
@@ -416,9 +450,10 @@ fn exit_code_for_http_status(status: u16) -> Option<u8> {
 }
 
 fn classify_exit_code(err: &anyhow::Error) -> u8 {
-    let via_proxy = err.chain().any(|c| c.downcast_ref::<ProxyRequestError>().is_some());
+    let causes = collect_error_causes(err);
+    let via_proxy = causes.iter().any(|c| c.downcast_ref::<ProxyRequestError>().is_some());
 
-    for cause in err.chain() {
+    for &cause in &causes {
         if cause.downcast_ref::<ReadTimeout>().is_some() {
             return EXIT_TIMEOUT;
         }
@@ -469,7 +504,7 @@ fn classify_exit_code(err: &anyhow::Error) -> u8 {
         }
     }
 
-    for cause in err.chain() {
+    for &cause in &causes {
         if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
             if let Some(status) = req_err.status()
                 && let Some(code) = exit_code_for_http_status(status.as_u16())
@@ -482,7 +517,7 @@ fn classify_exit_code(err: &anyhow::Error) -> u8 {
         }
     }
 
-    for cause in err.chain() {
+    for &cause in &causes {
         let msg = cause.to_string().to_lowercase();
         if is_cert_verify_message(&msg) {
             return EXIT_TLS_CERT_VERIFY;
@@ -492,14 +527,14 @@ fn classify_exit_code(err: &anyhow::Error) -> u8 {
         }
     }
 
-    for cause in err.chain() {
+    for &cause in &causes {
         let msg = cause.to_string().to_lowercase();
         if is_dns_message(&msg) {
             return if via_proxy { EXIT_PROXY_DNS } else { EXIT_HOST_DNS };
         }
     }
 
-    for cause in err.chain() {
+    for &cause in &causes {
         if let Some(req_err) = cause.downcast_ref::<reqwest::Error>()
             && req_err.is_connect()
         {
@@ -511,7 +546,7 @@ fn classify_exit_code(err: &anyhow::Error) -> u8 {
         }
     }
 
-    for cause in err.chain() {
+    for &cause in &causes {
         if let Some(tagged) = cause.downcast_ref::<ExitCodeError>() {
             return tagged.code;
         }
@@ -1346,10 +1381,10 @@ struct Args {
     )]
     newer: bool,
 
-    /// Do not send If-Modified-Since header in -N mode; send preliminary HEAD request instead
+    /// Suppress the If-Modified-Since header on GET in -N mode and rely strictly on HEAD Last-Modified
     #[arg(
         long = "no-if-modified-since",
-        help = "In -N mode, use HEAD request instead of If-Modified-Since header"
+        help = "In -N mode, suppress If-Modified-Since on GET and rely only on HEAD Last-Modified"
     )]
     no_if_modified_since: bool,
 
@@ -1879,22 +1914,132 @@ fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
     Ok(Some(client_config))
 }
 
-/// Check whether a non-empty proxy environment variable is configured for `url`'s scheme.
-/// An empty value (e.g. `HTTP_PROXY=""`) is treated as unset so it neither bypasses
-/// `resolve_safe_ips` nor triggers a false `ProxyIpPolicyConflict`.
-fn is_env_proxy_configured(url: &Url, args: &Args) -> bool {
-    if args.no_proxy {
-        return false;
+/// Look up a proxy environment variable pair `(lower, upper)` where lowercase takes
+/// precedence (including shadowing uppercase when set to an empty string). When
+/// `skip_upper_if_cgi` is true and `REQUEST_METHOD` is set, the uppercase variable is
+/// ignored (RFC 3875 / HTTPoxy protection, matching `hyper-util` / `reqwest`).
+fn env_var_case_precedence(lower: &str, upper: &str, skip_upper_if_cgi: bool) -> Option<String> {
+    if let Ok(val) = std::env::var(lower) {
+        let trimmed = val.trim();
+        return if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
     }
-    let non_empty = |key: &str| std::env::var(key).is_ok_and(|v| !v.trim().is_empty());
+    if skip_upper_if_cgi && std::env::var_os("REQUEST_METHOD").is_some() {
+        return None;
+    }
+    if let Ok(val) = std::env::var(upper) {
+        let trimmed = val.trim();
+        return if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+    }
+    None
+}
 
-    let scheme_proxy = match url.scheme() {
-        "http" => non_empty("HTTP_PROXY") || non_empty("http_proxy"),
-        "https" => non_empty("HTTPS_PROXY") || non_empty("https_proxy"),
-        _ => false,
+/// Split an optional `:port` suffix from a `NO_PROXY` entry, respecting bracketed IPv6.
+fn split_no_proxy_host_port(entry: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = entry.strip_prefix('[') {
+        if let Some(end_bracket) = rest.find(']') {
+            let host = &rest[..end_bracket];
+            let after = &rest[end_bracket + 1..];
+            if let Some(port_str) = after.strip_prefix(':')
+                && let Ok(port) = port_str.parse::<u16>()
+            {
+                return (host, Some(port));
+            }
+            return (host, None);
+        }
+        return (entry, None);
+    }
+    if let Some((host, port_str)) = entry.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (host, Some(port));
+    }
+    (entry, None)
+}
+
+/// Evaluate whether `url` matches a comma-separated `NO_PROXY` / `no_proxy` list
+/// (supporting `*`, CIDR subnets, exact IPs, domain suffixes, and optional `:port`).
+fn no_proxy_matches(url: &Url, no_proxy_list: &str) -> bool {
+    let Some(host_raw) = url.host_str() else {
+        return false;
     };
+    let url_port = url.port_or_known_default();
+    let host_unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
+    let url_ip = host_unbracketed.parse::<IpAddr>().ok();
+    let host_norm = normalize_host(host_unbracketed);
 
-    scheme_proxy || non_empty("ALL_PROXY") || non_empty("all_proxy")
+    for raw_entry in no_proxy_list.split(',') {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let (entry_host, entry_port) = split_no_proxy_host_port(entry);
+        if let Some(ep) = entry_port
+            && url_port != Some(ep)
+        {
+            continue;
+        }
+        if let Some(ip) = url_ip {
+            if let Ok(net) = entry_host.parse::<IpNet>() {
+                if net.contains(&ip) {
+                    return true;
+                }
+                continue;
+            }
+            if let Ok(entry_ip) = entry_host.parse::<IpAddr>() {
+                if entry_ip == ip {
+                    return true;
+                }
+                continue;
+            }
+        }
+        let pattern = entry_host.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+        if pattern.is_empty() {
+            continue;
+        }
+        if host_norm == pattern
+            || (host_norm.len() > pattern.len()
+                && host_norm.ends_with(&pattern)
+                && host_norm.as_bytes()[host_norm.len() - pattern.len() - 1] == b'.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the active proxy URL for `url` from environment variables, applying
+/// `NO_PROXY`/`no_proxy`, CGI `REQUEST_METHOD`, lowercase precedence, and proxy URI
+/// validation. Returning `None` guarantees a direct connection (with `builder.no_proxy()`).
+fn resolve_env_proxy_url(url: &Url, args: &Args) -> Option<String> {
+    if args.no_proxy {
+        return None;
+    }
+
+    if let Some(no_proxy) = env_var_case_precedence("no_proxy", "NO_PROXY", false)
+        && no_proxy_matches(url, &no_proxy)
+    {
+        return None;
+    }
+
+    let candidate = match url.scheme() {
+        "http" => env_var_case_precedence("http_proxy", "HTTP_PROXY", true),
+        "https" => env_var_case_precedence("https_proxy", "HTTPS_PROXY", false),
+        _ => None,
+    }
+    .or_else(|| env_var_case_precedence("all_proxy", "ALL_PROXY", false))?;
+
+    // Only treat the proxy as active if reqwest accepts the proxy URI; otherwise
+    // fall back to pinned direct resolution (with builder.no_proxy()).
+    if reqwest::Proxy::all(&candidate).is_ok() { Some(candidate) } else { None }
+}
+
+/// Check whether an active, valid proxy environment variable applies to `url`.
+fn is_env_proxy_configured(url: &Url, args: &Args) -> bool {
+    resolve_env_proxy_url(url, args).is_some()
 }
 
 /// Parse an RFC 9110 §14.4 `unsatisfied-range` `Content-Range` header
@@ -1909,16 +2054,30 @@ fn parse_unsatisfied_content_range(header_value: &str) -> Option<u64> {
     parse_decimal(complete_length)
 }
 
+#[cfg(test)]
 fn build_client(
     args: &Args,
     resolve_addrs: Option<(&str, &[SocketAddr])>,
     tls_config: &Option<ClientConfig>,
 ) -> Result<Client> {
+    build_client_with_proxy(args, resolve_addrs, None, tls_config)
+}
+
+fn build_client_with_proxy(
+    args: &Args,
+    resolve_addrs: Option<(&str, &[SocketAddr])>,
+    proxy_url: Option<&str>,
+    tls_config: &Option<ClientConfig>,
+) -> Result<Client> {
     validate_http_version_args(args)?;
 
+    // Always disable reqwest's implicit system proxy matcher so rget's proxy decision
+    // is the single source of truth: direct clients always use resolve_to_addrs, and
+    // proxied clients always route through the explicitly matched proxy URL.
     let mut builder = Client::builder()
         .use_rustls_tls()
         .hickory_dns(true)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(args.user_agent.as_deref().unwrap_or(concat!(
             env!("CARGO_PKG_NAME"),
@@ -1943,8 +2102,11 @@ fn build_client(
         let _ = get_doh_resolver(args);
         builder = builder.dns_resolver(Arc::new(DohReqwestResolver));
     }
-    if args.no_proxy {
-        builder = builder.no_proxy();
+    if let Some(proxy_str) = proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_str).map_err(|e| {
+            PermanentError::ClientBuilderError(format!("Invalid proxy URL '{proxy_str}': {e}"))
+        })?;
+        builder = builder.proxy(proxy);
     }
 
     if args.insecure {
@@ -2242,6 +2404,17 @@ impl CredentialScope {
         })
     }
 
+    /// Ratchet an HTTP scope up to HTTPS once any hop upgrades to `https://`
+    /// (via HSTS or a `3xx` redirect) so subsequent hops cannot downgrade back to `http://`.
+    fn ratchet_https(&mut self, url: &Url) {
+        if url.scheme() == "https" {
+            if !self.require_https && self.port == Some(80) {
+                self.port = url.port_or_known_default();
+            }
+            self.require_https = true;
+        }
+    }
+
     fn allows(&self, url: &Url) -> bool {
         let Some(target_host) = url.host_str() else {
             return false;
@@ -2340,6 +2513,75 @@ fn validate_redirect(
     Ok(())
 }
 
+/// Obtain (or construct and cache) a `Client` for `current_url`.
+/// Direct connections resolve and pin the exact host string via `resolve_safe_ips` +
+/// `resolve_to_addrs` and disable reqwest's implicit proxy matcher; proxy connections
+/// enforce IP/HTTP3 policy checks and attach the exact matched proxy URL.
+async fn get_or_build_client_for_url(
+    current_url: &Url,
+    args: &Args,
+    client_cache: &mut HashMap<String, Client>,
+    tls_config: &Option<ClientConfig>,
+) -> Result<Client> {
+    if let Some(proxy_url) = resolve_env_proxy_url(current_url, args) {
+        if args.http3 {
+            return Err(PermanentError::InvalidArguments(
+                "--http3 cannot be used with an HTTP proxy".to_string(),
+            )
+            .into());
+        }
+        if args.no_private_ips || args.ipv4_only || args.ipv6_only {
+            let mut flags: Vec<&str> = Vec::new();
+            if args.no_private_ips {
+                flags.push("--no-private-ips");
+            }
+            if args.ipv4_only {
+                flags.push("-4");
+            }
+            if args.ipv6_only {
+                flags.push("-6");
+            }
+            return Err(PermanentError::ProxyIpPolicyConflict(flags.join(", ")).into());
+        }
+
+        let cache_key = format!("__proxy_{proxy_url}__");
+        if let Some(cached_client) = client_cache.get(&cache_key) {
+            if args.verbose {
+                eprintln!("   Reusing connection via proxy");
+            }
+            Ok(cached_client.clone())
+        } else {
+            let new_client = build_client_with_proxy(args, None, Some(&proxy_url), tls_config)?;
+            client_cache.insert(cache_key, new_client.clone());
+            Ok(new_client)
+        }
+    } else {
+        let host_raw = current_url.host_str().ok_or_else(|| anyhow::anyhow!("No host in URL"))?;
+        // Key by exact lowercased host (preserving any trailing dot) so `example.com` and
+        // `example.com.` never share a cache entry whose `resolve_to_addrs` override only
+        // matches the other spelling.
+        let host_exact = host_raw.to_ascii_lowercase();
+        let port = current_url.port_or_known_default().unwrap_or(443);
+        let cache_key = format!("{}://{}:{}", current_url.scheme(), host_exact, port);
+
+        if let Some(cached_client) = client_cache.get(&cache_key) {
+            if args.verbose {
+                eprintln!("   Reusing connection for {host_raw}");
+            }
+            Ok(cached_client.clone())
+        } else {
+            let safe_ips = resolve_safe_ips(current_url, args).await?;
+            if !args.quiet {
+                eprintln!("Connecting to {} ({})", host_raw, safe_ips[0].ip());
+            }
+            let new_client =
+                build_client_with_proxy(args, Some((host_raw, &safe_ips)), None, tls_config)?;
+            client_cache.insert(cache_key, new_client.clone());
+            Ok(new_client)
+        }
+    }
+}
+
 async fn resolve_final_url_and_client(
     initial_url: Url,
     args: &Args,
@@ -2351,7 +2593,7 @@ async fn resolve_final_url_and_client(
     known_etag: Option<&str>,
     rl_tracker: &mut RateLimitTracker,
 ) -> Result<ResolvedTarget> {
-    let redirect_scope = CredentialScope::from_url(&initial_url);
+    let mut redirect_scope = CredentialScope::from_url(&initial_url);
     let mut current_url = initial_url;
     let mut redirect_count = 0;
 
@@ -2365,6 +2607,9 @@ async fn resolve_final_url_and_client(
             )
             .into());
         }
+        if let Some(ref mut scope) = redirect_scope {
+            scope.ratchet_https(&current_url);
+        }
 
         rl_tracker.wait_before_request(&current_url, &Method::HEAD, args).await;
 
@@ -2372,61 +2617,9 @@ async fn resolve_final_url_and_client(
             eprintln!("-> Requesting: {current_url}");
         }
 
+        let client =
+            get_or_build_client_for_url(&current_url, args, client_cache, tls_config).await?;
         let via_proxy = is_env_proxy_configured(&current_url, args);
-        let client = if via_proxy {
-            if args.http3 {
-                return Err(PermanentError::InvalidArguments(
-                    "--http3 cannot be used with an HTTP proxy".to_string(),
-                )
-                .into());
-            }
-            if args.no_private_ips || args.ipv4_only || args.ipv6_only {
-                let mut flags: Vec<&str> = Vec::new();
-                if args.no_private_ips {
-                    flags.push("--no-private-ips");
-                }
-                if args.ipv4_only {
-                    flags.push("-4");
-                }
-                if args.ipv6_only {
-                    flags.push("-6");
-                }
-                return Err(PermanentError::ProxyIpPolicyConflict(flags.join(", ")).into());
-            }
-
-            let cache_key = format!("__proxy_{}__", current_url.scheme());
-            if let Some(cached_client) = client_cache.get(&cache_key) {
-                if args.verbose {
-                    eprintln!("   Reusing connection via proxy");
-                }
-                cached_client.clone()
-            } else {
-                let new_client = build_client(args, None, tls_config)?;
-                client_cache.insert(cache_key, new_client.clone());
-                new_client
-            }
-        } else {
-            let host_raw =
-                current_url.host_str().ok_or_else(|| anyhow::anyhow!("No host in URL"))?;
-            let host_norm = normalize_host(host_raw);
-            let port = current_url.port_or_known_default().unwrap_or(443);
-            let cache_key = format!("{}://{}:{}", current_url.scheme(), host_norm, port);
-
-            if let Some(cached_client) = client_cache.get(&cache_key) {
-                if args.verbose {
-                    eprintln!("   Reusing connection for {host_raw}");
-                }
-                cached_client.clone()
-            } else {
-                let safe_ips = resolve_safe_ips(&current_url, args).await?;
-                if !args.quiet {
-                    eprintln!("Connecting to {} ({})", host_raw, safe_ips[0].ip());
-                }
-                let new_client = build_client(args, Some((host_raw, &safe_ips)), tls_config)?;
-                client_cache.insert(cache_key, new_client.clone());
-                new_client
-            }
-        };
 
         let same_host = cred_scope.is_some_and(|scope| scope.allows(&current_url));
 
@@ -2535,6 +2728,9 @@ async fn resolve_final_url_and_client(
                 last_modified: None,
                 etag,
                 same_host,
+                head_failed: false,
+                redirect_scope,
+                redirect_count,
                 prefetched_get: None,
             });
         }
@@ -2595,10 +2791,7 @@ async fn resolve_final_url_and_client(
             if response.content_length().is_some_and(|n| n <= 16 * 1024) {
                 let _ = response.bytes().await;
             }
-            let cd = headers
-                .get(CONTENT_DISPOSITION)
-                .and_then(|v| v.to_str().ok())
-                .map(std::string::ToString::to_string);
+            let cd = headers.get(CONTENT_DISPOSITION).map(|v| header_bytes_to_string(v.as_bytes()));
             let lm = headers
                 .get(LAST_MODIFIED)
                 .and_then(|v| v.to_str().ok())
@@ -2632,10 +2825,7 @@ async fn resolve_final_url_and_client(
                 }
                 len
             };
-            let cd = headers
-                .get(CONTENT_DISPOSITION)
-                .and_then(|v| v.to_str().ok())
-                .map(std::string::ToString::to_string);
+            let cd = headers.get(CONTENT_DISPOSITION).map(|v| header_bytes_to_string(v.as_bytes()));
             let lm = headers
                 .get(LAST_MODIFIED)
                 .and_then(|v| v.to_str().ok())
@@ -2653,6 +2843,7 @@ async fn resolve_final_url_and_client(
         };
 
         if status.is_success() || status.is_client_error() || status.is_server_error() {
+            let head_failed = !is_zero_byte_range_probe && !status.is_success();
             return Ok(ResolvedTarget {
                 client,
                 final_url: current_url,
@@ -2661,6 +2852,9 @@ async fn resolve_final_url_and_client(
                 last_modified,
                 etag,
                 same_host,
+                head_failed,
+                redirect_scope,
+                redirect_count,
                 prefetched_get,
             });
         }
@@ -2792,7 +2986,14 @@ async fn download_one_with_retries(
                 resolved.content_disposition.as_deref(),
                 resolved.last_modified.as_deref(),
                 resolved.etag.as_deref(),
+                resolved.head_failed,
+                resolved.redirect_scope,
+                resolved.redirect_count,
                 &mut expected_etag,
+                client_cache,
+                hsts_db,
+                tls_config,
+                cred_scope,
                 &mut attempt_used_filenames,
                 shared_used_filenames,
                 expected_sha256,
@@ -2849,6 +3050,7 @@ async fn run_batch_parallel(
     used_filenames: &mut HashMap<PathBuf, u32>,
     tls_config: &Arc<Option<ClientConfig>>,
     netrc: Option<&Arc<netrc::Netrc>>,
+    rl_tracker: &mut RateLimitTracker,
 ) -> (usize, Option<u8>) {
     let limiter = Arc::new(ConcurrencyLimiter::new(max_concurrent, max_concurrent_per_domain));
     let shared_clients = Arc::new(std::sync::Mutex::new(client_cache.clone()));
@@ -2863,6 +3065,7 @@ async fn run_batch_parallel(
         let shared_used = Arc::clone(&shared_used);
         let tls_config = Arc::clone(tls_config);
         let netrc = netrc.map(Arc::clone);
+        let mut local_rl_tracker = rl_tracker.clone();
 
         join_set.spawn(async move {
             let _permit = limiter.acquire(&job.url).await;
@@ -2875,7 +3078,6 @@ async fn run_batch_parallel(
             let mut local_hsts = shared_hsts.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut local_used = HashMap::new();
             let mut local_dir_cache = DirCache::default();
-            let mut local_rl_tracker = RateLimitTracker::new();
 
             let result = download_one_with_retries(
                 &job.url,
@@ -3118,6 +3320,7 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
             &mut used_filenames,
             &tls_config,
             netrc.as_ref(),
+            &mut rl_tracker,
         )
         .await;
         if failed > 0 {
@@ -3179,6 +3382,8 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                         &resolved.client,
                         &resolved.final_url,
                         resolved.prefetched_get,
+                        resolved.redirect_scope,
+                        resolved.redirect_count,
                         &current_args,
                         &mut client_cache,
                         hsts_db,
@@ -3305,6 +3510,23 @@ fn split_filename_ext(filename: &str) -> (&str, &str) {
     }
 }
 
+/// Re-apply Windows filename sanitization after byte-length truncation or numbering so
+/// shortening a name can never expose a trailing dot/space or reserved device stem.
+#[cfg(windows)]
+fn resanitize_after_truncation(name: String) -> String {
+    let resanitized = sanitize_filename(&name);
+    if resanitized.len() > MAX_FILENAME_BYTES {
+        truncate_str_to_byte_limit(&resanitized, MAX_FILENAME_BYTES).to_string()
+    } else {
+        resanitized
+    }
+}
+
+#[cfg(not(windows))]
+fn resanitize_after_truncation(name: String) -> String {
+    name
+}
+
 /// Truncate a filename to fit within `MAX_FILENAME_BYTES`, preserving extension if possible.
 fn truncate_filename_to_limit(filename: &str) -> String {
     if filename.len() <= MAX_FILENAME_BYTES {
@@ -3316,13 +3538,15 @@ fn truncate_filename_to_limit(filename: &str) -> String {
     let ext_bytes = ext.len();
     let max_base_bytes = MAX_FILENAME_BYTES.saturating_sub(ext_bytes);
 
-    if max_base_bytes == 0 {
+    let truncated = if max_base_bytes == 0 {
         // Extension alone is too long or equal to limit, just truncate the whole thing
-        return truncate_str_to_byte_limit(filename, MAX_FILENAME_BYTES).to_string();
-    }
+        truncate_str_to_byte_limit(filename, MAX_FILENAME_BYTES).to_string()
+    } else {
+        let truncated_base = truncate_str_to_byte_limit(base, max_base_bytes);
+        format!("{truncated_base}{ext}")
+    };
 
-    let truncated_base = truncate_str_to_byte_limit(base, max_base_bytes);
-    format!("{truncated_base}{ext}")
+    resanitize_after_truncation(truncated)
 }
 
 fn resolve_output_path(original_path: &Path) -> Result<PathBuf> {
@@ -3514,19 +3738,26 @@ fn is_ip_allowed(addr: &SocketAddr, args: &Args) -> bool {
 /// - Validating disposition type exists and is valid
 /// - Prioritizing filename* over filename
 /// - Proper charset decoding for extended parameters
+/// - Treating valid RFC 6266 §4.2 extension disposition tokens as attachment
 fn parse_content_disposition_header(header_value: &str) -> Option<String> {
     let data = parse_content_disposition(header_value);
 
-    // 1. Validate Type
-    match data.disposition {
+    // 1. Validate disposition type per RFC 6266 §4.2: inline, attachment, or a valid
+    // RFC 7230 extension token (form-data and syntactically invalid tokens are ignored).
+    match &data.disposition {
         DispositionType::Attachment | DispositionType::Inline => {},
+        DispositionType::Extension(token) if is_http_token(token) => {},
         _ => return None,
     }
 
     // 2. Extract 'filename'
-    // The parser internally resolves 'filename*' vs 'filename' precedence,
-    // handles charset decoding, and provides UTF-8 fallback on unrecognized encoding.
+    // Empty values return None so callers fall back to URL-derived filenames and
+    // do not synthesize "download".
     if let Some(name) = data.params.get("filename") {
+        let stripped = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        if stripped.trim().is_empty() {
+            return None;
+        }
         return Some(sanitize_filename(name));
     }
 
@@ -3574,9 +3805,38 @@ fn sanitize_filename(filename: &str) -> String {
         let stem = sanitized.split('.').next().unwrap_or("").trim_end().to_uppercase();
 
         let reserved_names = [
-            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-            "COM8", "COM9", "COM0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
-            "LPT9", "LPT0",
+            "CON",
+            "PRN",
+            "AUX",
+            "NUL",
+            "CONIN$",
+            "CONOUT$",
+            "COM0",
+            "COM1",
+            "COM2",
+            "COM3",
+            "COM4",
+            "COM5",
+            "COM6",
+            "COM7",
+            "COM8",
+            "COM9",
+            "COM\u{00B9}",
+            "COM\u{00B2}",
+            "COM\u{00B3}",
+            "LPT0",
+            "LPT1",
+            "LPT2",
+            "LPT3",
+            "LPT4",
+            "LPT5",
+            "LPT6",
+            "LPT7",
+            "LPT8",
+            "LPT9",
+            "LPT\u{00B9}",
+            "LPT\u{00B2}",
+            "LPT\u{00B3}",
         ];
 
         if reserved_names.contains(&stem.as_str()) {
@@ -3882,11 +4142,36 @@ fn check_file_after_open(
     Ok(())
 }
 
+/// Verify that a preexisting temp file is owned by the current process UID before
+/// finalizing it into `output_path` without opening it for append.
+#[cfg(unix)]
+fn verify_temp_file_owner(path: &Path, info: &FileInfo, insecure_owner: bool) -> Result<()> {
+    if !insecure_owner {
+        let process_uid = rustix::process::getuid().as_raw();
+        if info.uid != process_uid {
+            return Err(PermanentError::FileOwnerMismatch {
+                path: path.to_path_buf(),
+                expected_uid: process_uid,
+                actual_uid: info.uid,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_temp_file_owner(_path: &Path, _info: &FileInfo, _insecure_owner: bool) -> Result<()> {
+    Ok(())
+}
+
 /// File metadata obtained through the `DirCache` (avoids `AT_FDCWD` stat calls).
 struct FileInfo {
     size: u64,
     modified: Option<SystemTime>,
     is_regular: bool,
+    #[cfg(unix)]
+    uid: u32,
 }
 
 /// Output path and `used_filenames` bookkeeping pinned by the first attempt of a
@@ -4018,6 +4303,14 @@ fn evaluate_local_target(
         }
     }
 
+    // Whether a valid partial temp file is available to resume in --temp --continue mode.
+    let has_resumable_temp = temp_path.is_some()
+        && args.resume
+        && !force_overwrite
+        && temp_info.as_ref().is_some_and(|t| {
+            t.is_regular && t.size > 0 && expected_length.is_none_or(|total| t.size < total)
+        });
+
     if let Some(out_info) = output_info {
         let existing_size = out_info.size;
 
@@ -4025,6 +4318,7 @@ fn evaluate_local_target(
             && args.resume
             && !newer_forces_restart
             && !force_overwrite
+            && !has_resumable_temp
             && let Some(total) = expected_length
             && existing_size > total
         {
@@ -4088,10 +4382,6 @@ fn evaluate_local_target(
     }
 
     if let Some(tp) = temp_path {
-        if newer_forces_restart {
-            return Ok(LocalTargetAction::Proceed { start_byte: 0, force_truncate: true });
-        }
-
         if let Some(t_info) = temp_info
             && args.resume
             && !force_overwrite
@@ -4116,6 +4406,7 @@ fn evaluate_local_target(
                     return Ok(LocalTargetAction::AlreadyComplete);
                 }
                 if start_byte >= total {
+                    verify_temp_file_owner(tp, t_info, args.insecure_owner)?;
                     if !args.quiet {
                         eprintln!(
                             "Temp file '{}' already fully downloaded, finalizing...",
@@ -4144,7 +4435,13 @@ fn evaluate_local_target(
                 eprintln!("Resuming temp file '{}' from byte {}", tp.display(), start_byte);
             }
             return Ok(LocalTargetAction::Proceed { start_byte, force_truncate: false });
-        } else if temp_info.is_some() && !args.resume && !force_overwrite {
+        }
+
+        if newer_forces_restart {
+            return Ok(LocalTargetAction::Proceed { start_byte: 0, force_truncate: true });
+        }
+
+        if temp_info.is_some() && !args.resume && !force_overwrite {
             if !args.quiet {
                 eprintln!(
                     "Existing temp file '{}' found, starting fresh (use --continue to resume)",
@@ -4213,7 +4510,7 @@ fn stat_file_via_cache(path: &Path, cache: &mut DirCache) -> Result<Option<FileI
                 .into());
             }
             #[cfg(unix)]
-            {
+            let uid = {
                 use cap_std::fs::MetadataExt;
                 if let Some(device_type) = is_block_or_char_device(metadata.mode()) {
                     return if device_type == "block" {
@@ -4222,7 +4519,8 @@ fn stat_file_via_cache(path: &Path, cache: &mut DirCache) -> Result<Option<FileI
                         Err(PermanentError::CharDeviceNotAllowed(path.to_path_buf()).into())
                     };
                 }
-            }
+                metadata.uid()
+            };
             let is_regular = ft.is_file();
             let size = if is_regular { metadata.len() } else { 0 };
             let modified = if is_regular {
@@ -4230,7 +4528,13 @@ fn stat_file_via_cache(path: &Path, cache: &mut DirCache) -> Result<Option<FileI
             } else {
                 None
             };
-            Ok(Some(FileInfo { size, modified, is_regular }))
+            Ok(Some(FileInfo {
+                size,
+                modified,
+                is_regular,
+                #[cfg(unix)]
+                uid,
+            }))
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
@@ -4764,9 +5068,11 @@ fn parse_decimal(s: &str) -> Option<u64> {
 
 /// Check if an error is permanent (should not be retried)
 fn is_permanent_error(err: &anyhow::Error) -> bool {
+    let causes = collect_error_causes(err);
+
     // 1. Check our custom permanent errors anywhere in the chain (wrappers such as
     // ExitCodeError or ProxyRequestError may sit above PermanentError).
-    for cause in err.chain() {
+    for &cause in &causes {
         if let Some(pe) = cause.downcast_ref::<PermanentError>() {
             // HttpClientError and HttpRateLimited carry HTTP error statuses.
             // 5xx server errors, 429 Too Many Requests, and any response with
@@ -4790,7 +5096,7 @@ fn is_permanent_error(err: &anyhow::Error) -> bool {
     }
 
     // 2. Walk the entire error chain to catch nested errors
-    for cause in err.chain() {
+    for &cause in &causes {
         // --- TLS / Certificate Errors ---
         // Catch explicit rustls errors
         if cause.downcast_ref::<rustls::Error>().is_some() {
@@ -5023,17 +5329,19 @@ fn truncate_numbered_filename(filename: &str, number: u32, keep_extension: bool)
         format!("{ext}.{number}") // file.ext.1
     };
 
-    if suffix.len() >= MAX_FILENAME_BYTES {
+    let truncated = if suffix.len() >= MAX_FILENAME_BYTES {
         // No room left for any of the base: drop the extension and truncate the
         // whole name, keeping only the number (which is at most 10 digits, so
         // this always fits).
         let num = format!(".{number}");
         let max_base_bytes = MAX_FILENAME_BYTES.saturating_sub(num.len());
-        return format!("{}{}", truncate_str_to_byte_limit(filename, max_base_bytes), num);
-    }
+        format!("{}{}", truncate_str_to_byte_limit(filename, max_base_bytes), num)
+    } else {
+        let max_base_bytes = MAX_FILENAME_BYTES - suffix.len();
+        format!("{}{}", truncate_str_to_byte_limit(base, max_base_bytes), suffix)
+    };
 
-    let max_base_bytes = MAX_FILENAME_BYTES - suffix.len();
-    format!("{}{}", truncate_str_to_byte_limit(base, max_base_bytes), suffix)
+    resanitize_after_truncation(truncated)
 }
 
 /// Resolve a unique output path, handling --multiple-copies numbering.
@@ -5462,33 +5770,46 @@ struct JsonDownloadEntry {
     size: Option<u64>,
 }
 
-/// Fetch JSON body from a URL (using existing client/redirect infrastructure).
+/// Fetch JSON body from a URL, following any GET-stage 3xx redirects through the
+/// shared redirect policy, HSTS, DNS pinning, and credential-scope checks.
 async fn fetch_json_body(
     client: &Client,
     url: &Url,
-    prefetched_get: Option<Response>,
+    mut prefetched_get: Option<Response>,
+    mut redirect_scope: Option<CredentialScope>,
+    mut redirect_count: usize,
     args: &Args,
+    client_cache: &mut HashMap<String, Client>,
+    hsts_db: &mut HstsMap,
+    tls_config: &Option<ClientConfig>,
+    cred_scope: Option<&CredentialScope>,
     send_auth: bool,
     netrc: Option<&netrc::Netrc>,
     rl_tracker: &mut RateLimitTracker,
 ) -> Result<String> {
-    let response = if let Some(resp) = prefetched_get {
-        resp
-    } else {
-        rl_tracker.wait_before_request(url, &Method::GET, args).await;
+    let mut current_client = client.clone();
+    let mut current_url = url.clone();
+    let mut current_send_auth = send_auth;
+
+    let response = loop {
+        if let Some(resp) = prefetched_get.take() {
+            break resp;
+        }
+
+        rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
 
         let request = apply_request_auth(
-            apply_http_version(client.get(url.clone()), args),
+            apply_http_version(current_client.get(current_url.clone()), args),
             args,
-            url,
+            &current_url,
             netrc,
-            send_auth,
+            current_send_auth,
             false,
         );
 
         let resp = request.send().await.map_err(|e| {
             wrap_send_err(
-                is_env_proxy_configured(url, args),
+                is_env_proxy_configured(&current_url, args),
                 e,
                 "Failed to send GET request for JSON",
             )
@@ -5496,24 +5817,55 @@ async fn fetch_json_body(
         let status = resp.status();
 
         if status.is_redirection() {
-            rl_tracker.record_response(url, &Method::GET, status, resp.headers(), args);
-            if let Some(location) = resp.headers().get(LOCATION) {
-                let location_str = location.to_str().unwrap_or("<invalid>");
-                return Err(PermanentError::RedirectOnGet {
-                    status: status.as_u16(),
-                    location: location_str.to_string(),
-                }
+            rl_tracker.record_response(&current_url, &Method::GET, status, resp.headers(), args);
+            let location_opt = resp.headers().get(LOCATION).cloned();
+            if resp.content_length().is_some_and(|n| n <= 16 * 1024) {
+                let _ = resp.bytes().await;
+            }
+            let Some(location) = location_opt else {
+                return Err(PermanentError::RedirectWithoutLocation(status.as_u16()).into());
+            };
+            let location_str = location.to_str().context("Invalid Location header")?;
+            let mut next_url =
+                current_url.join(location_str).context("Failed to resolve redirect URL")?;
+            validate_redirect(
+                args,
+                status.as_u16(),
+                &current_url,
+                &next_url,
+                redirect_scope.as_ref(),
+                redirect_count,
+            )?;
+            redirect_count += 1;
+            try_hsts_upgrade(&mut next_url, hsts_db, args)?;
+            validate_url(&next_url, args.insecure)?;
+            if args.http3 && next_url.scheme() != "https" {
+                return Err(PermanentError::InvalidArguments(
+                    "--http3 requires an https:// URL".to_string(),
+                )
                 .into());
             }
-            return Err(PermanentError::RedirectWithoutLocation(status.as_u16()).into());
+            if let Some(ref mut scope) = redirect_scope {
+                scope.ratchet_https(&next_url);
+            }
+            if args.verbose {
+                eprintln!("   Redirecting GET to: {next_url}");
+            }
+            current_client =
+                get_or_build_client_for_url(&next_url, args, client_cache, tls_config).await?;
+            current_send_auth = cred_scope.is_some_and(|scope| scope.allows(&next_url));
+            current_url = next_url;
+            continue;
         }
 
         if !status.is_success() {
-            return Err(handle_error_response(resp, url, &Method::GET, args, rl_tracker).await);
+            return Err(
+                handle_error_response(resp, &current_url, &Method::GET, args, rl_tracker).await
+            );
         }
 
-        rl_tracker.record_response(url, &Method::GET, status, resp.headers(), args);
-        resp
+        rl_tracker.record_response(&current_url, &Method::GET, status, resp.headers(), args);
+        break resp;
     };
 
     let content_type =
@@ -5531,7 +5883,7 @@ async fn fetch_json_body(
         return Err(PermanentError::FileSizeExceedsLimit {
             size: len,
             max: limit,
-            url: url.to_string(),
+            url: current_url.to_string(),
         }
         .into());
     }
@@ -5557,6 +5909,8 @@ async fn process_json_downloads(
     client: &Client,
     json_url: &Url,
     prefetched_get: Option<Response>,
+    redirect_scope: Option<CredentialScope>,
+    redirect_count: usize,
     args: &Args,
     client_cache: &mut HashMap<String, Client>,
     hsts_db: &mut HstsMap,
@@ -5577,7 +5931,13 @@ async fn process_json_downloads(
         client,
         json_url,
         prefetched_get,
+        redirect_scope,
+        redirect_count,
         args,
+        client_cache,
+        hsts_db,
+        tls_config,
+        cred_scope,
         send_auth,
         netrc.map(std::ops::Deref::deref),
         rl_tracker,
@@ -5825,6 +6185,7 @@ async fn process_json_downloads(
             used_filenames,
             tls_config,
             netrc,
+            rl_tracker,
         )
         .await;
         if failed > 0 {
@@ -6004,11 +6365,18 @@ async fn download_file(
     url: &Url,
     mut prefetched_get: Option<Response>,
     args: &Args,
-    expected_length: Option<u64>,
+    mut expected_length: Option<u64>,
     content_disposition: Option<&str>,
     head_last_modified: Option<&str>,
     head_etag: Option<&str>,
+    head_failed: bool,
+    mut redirect_scope: Option<CredentialScope>,
+    mut redirect_count: usize,
     expected_etag: &mut Option<String>,
+    client_cache: &mut HashMap<String, Client>,
+    hsts_db: &mut HstsMap,
+    tls_config: &Option<ClientConfig>,
+    cred_scope: Option<&CredentialScope>,
     used_filenames: &mut HashMap<PathBuf, u32>,
     shared_used_filenames: Option<&std::sync::Mutex<HashMap<PathBuf, u32>>>,
     expected_sha256: Option<&str>,
@@ -6020,8 +6388,11 @@ async fn download_file(
     rl_tracker: &mut RateLimitTracker,
 ) -> Result<()> {
     let output_pinned = resolved_output.is_some();
+    let mut current_client = client.clone();
+    let mut current_url = url.clone();
+    let mut current_send_auth = send_auth;
 
-    let determined = determine_filename(args, url, content_disposition);
+    let determined = determine_filename(args, &current_url, content_disposition);
     let is_stdout = args.output.as_deref() == Some("-");
 
     let mut output_path = if let Some(ref output) = args.output {
@@ -6061,9 +6432,20 @@ async fn download_file(
         final_filename = truncated_name;
     }
 
+    // When HEAD failed (non-405 4xx/5xx) and neither -O nor Content-Disposition fixed the
+    // filename yet, defer pre-GET filename reservation and local target checks until GET
+    // returns so GET-only Content-Disposition or metadata is honored without colliding on
+    // the URL fallback across concurrent downloads.
+    let mut deferred_local_eval = !is_stdout
+        && head_failed
+        && args.output.is_none()
+        && content_disposition.is_none()
+        && !output_pinned;
+
     let mut initial_canonical_key: Option<PathBuf> = None;
     let mut prev_used_counter: Option<u32> = None;
-    if !is_stdout {
+    let mut pending_pin: Option<PinnedOutput> = None;
+    if !is_stdout && !deferred_local_eval {
         if let Some(pinned) = resolved_output.as_ref() {
             output_path = pinned.output_path.clone();
             if let Some(fname) = output_path.file_name().and_then(|s| s.to_str()) {
@@ -6099,28 +6481,36 @@ async fn download_file(
             if let Some(fname) = output_path.file_name().and_then(|s| s.to_str()) {
                 final_filename = fname.to_string();
             }
-            *resolved_output = Some(PinnedOutput {
+            let pin = PinnedOutput {
                 output_path: output_path.clone(),
                 canonical_key: unnumbered_output_path.clone(),
                 next_counter,
-            });
+            };
+            // Pin immediately only when the filename is explicitly fixed (-O) or already
+            // confirmed by HEAD Content-Disposition; otherwise hold as pending until GET
+            // completes so retries never drop a GET-only Content-Disposition filename.
+            if args.output.is_some() || content_disposition.is_some() {
+                *resolved_output = Some(pin);
+            } else {
+                pending_pin = Some(pin);
+            }
             initial_canonical_key = Some(unnumbered_output_path);
         }
     }
 
-    if !is_stdout {
-        check_path_before_open(&output_path, dir_cache)?;
-    }
-
-    let mut output_info =
-        if is_stdout { None } else { stat_file_via_cache(&output_path, dir_cache)? };
-
     let force_temp_for_verify = expected_sha256.is_some();
+
+    let mut output_info = if is_stdout || deferred_local_eval {
+        None
+    } else {
+        check_path_before_open(&output_path, dir_cache)?;
+        stat_file_via_cache(&output_path, dir_cache)?
+    };
 
     let mut temp_path = if (args.temp || force_temp_for_verify) && !is_stdout {
         let parent = output_path.parent().unwrap_or(Path::new("."));
         Some(generate_deterministic_temp_filename(
-            url,
+            &current_url,
             &final_filename,
             parent,
             args.tempnamelen,
@@ -6130,12 +6520,17 @@ async fn download_file(
         None
     };
 
-    let mut temp_info =
-        if let Some(ref tp) = temp_path { stat_file_via_cache(tp, dir_cache)? } else { None };
+    let mut temp_info = if deferred_local_eval {
+        None
+    } else if let Some(ref tp) = temp_path {
+        stat_file_via_cache(tp, dir_cache)?
+    } else {
+        None
+    };
 
     let mut start_byte: u64 = 0;
     let mut force_truncate = false;
-    if !is_stdout {
+    if !is_stdout && !deferred_local_eval {
         match evaluate_local_target(
             &output_path,
             temp_path.as_deref(),
@@ -6187,12 +6582,13 @@ async fn download_file(
             _ => true,
         };
 
-        // Wget rule: when resuming (--continue or start_byte > 0), do NOT send
-        // If-Modified-Since (which would return 304 Not Modified instead of 206 Partial Content).
+        // Send If-Modified-Since whenever no Range header is sent (start_byte == 0),
+        // including -c -N starting from byte 0. When start_byte > 0 (Range request),
+        // omit If-Modified-Since so the server responds with 206 Partial Content (not 304).
         let should_send_ims = args.newer
             && !args.no_if_modified_since
             && !force_no_ims
-            && !args.resume
+            && !deferred_local_eval
             && start_byte == 0
             && !is_stdout
             && size_matches
@@ -6209,9 +6605,9 @@ async fn download_file(
             prefetched
         } else {
             prefetched_get = None;
-            rl_tracker.wait_before_request(url, &Method::GET, args).await;
+            rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
 
-            let mut request = apply_http_version(client.get(url.clone()), args);
+            let mut request = apply_http_version(current_client.get(current_url.clone()), args);
             if range_sent {
                 request = request.header(RANGE, format!("bytes={start_byte}-"));
                 if let Some(etag) = expected_etag.as_deref()
@@ -6233,10 +6629,15 @@ async fn download_file(
                 ims_sent = true;
             }
 
-            let request = apply_request_auth(request, args, url, netrc, send_auth, false);
+            let request =
+                apply_request_auth(request, args, &current_url, netrc, current_send_auth, false);
 
             request.send().await.map_err(|e| {
-                wrap_send_err(is_env_proxy_configured(url, args), e, "Failed to send GET request")
+                wrap_send_err(
+                    is_env_proxy_configured(&current_url, args),
+                    e,
+                    "Failed to send GET request",
+                )
             })?
         };
 
@@ -6245,9 +6646,20 @@ async fn download_file(
         // Handle 304 Not Modified: if size mismatches, loop back with force_no_ims = true
         // so the full GET runs through the normal loop body (including Content-Disposition checks!).
         if status == StatusCode::NOT_MODIFIED {
-            rl_tracker.record_response(url, &Method::GET, status, current_response.headers(), args);
+            rl_tracker.record_response(
+                &current_url,
+                &Method::GET,
+                status,
+                current_response.headers(),
+                args,
+            );
             let local_size = output_info.as_ref().map_or(0, |i| i.size);
-            if let Some(exp_len) = expected_length
+            let resp_304_cl = current_response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            if let Some(exp_len) = expected_length.or(resp_304_cl)
                 && local_size != exp_len
             {
                 if cd_redirect_count >= MAX_REDIRECTS {
@@ -6279,20 +6691,61 @@ async fn download_file(
         }
 
         if status.is_redirection() {
-            rl_tracker.record_response(url, &Method::GET, status, current_response.headers(), args);
-            if let Some(location) = current_response.headers().get(LOCATION) {
-                let location_str = location.to_str().unwrap_or("<invalid>");
-                return Err(PermanentError::RedirectOnGet {
-                    status: status.as_u16(),
-                    location: location_str.to_string(),
-                }
+            rl_tracker.record_response(
+                &current_url,
+                &Method::GET,
+                status,
+                current_response.headers(),
+                args,
+            );
+            let location_opt = current_response.headers().get(LOCATION).cloned();
+            if current_response.content_length().is_some_and(|n| n <= 16 * 1024) {
+                let _ = current_response.bytes().await;
+            }
+            let Some(location) = location_opt else {
+                return Err(PermanentError::RedirectWithoutLocation(status.as_u16()).into());
+            };
+            let location_str = location.to_str().context("Invalid Location header")?;
+            let mut next_url =
+                current_url.join(location_str).context("Failed to resolve redirect URL")?;
+            validate_redirect(
+                args,
+                status.as_u16(),
+                &current_url,
+                &next_url,
+                redirect_scope.as_ref(),
+                redirect_count,
+            )?;
+            redirect_count += 1;
+            try_hsts_upgrade(&mut next_url, hsts_db, args)?;
+            validate_url(&next_url, args.insecure)?;
+            if args.http3 && next_url.scheme() != "https" {
+                return Err(PermanentError::InvalidArguments(
+                    "--http3 requires an https:// URL".to_string(),
+                )
                 .into());
             }
-            return Err(PermanentError::RedirectWithoutLocation(status.as_u16()).into());
+            if let Some(ref mut scope) = redirect_scope {
+                scope.ratchet_https(&next_url);
+            }
+            if args.verbose {
+                eprintln!("   Redirecting GET to: {next_url}");
+            }
+            current_client =
+                get_or_build_client_for_url(&next_url, args, client_cache, tls_config).await?;
+            current_send_auth = cred_scope.is_some_and(|scope| scope.allows(&next_url));
+            current_url = next_url;
+            continue;
         }
 
         if status == StatusCode::RANGE_NOT_SATISFIABLE && range_sent {
-            rl_tracker.record_response(url, &Method::GET, status, current_response.headers(), args);
+            rl_tracker.record_response(
+                &current_url,
+                &Method::GET,
+                status,
+                current_response.headers(),
+                args,
+            );
             if !args.quiet {
                 eprintln!("File already fully downloaded.");
             }
@@ -6301,9 +6754,8 @@ async fn download_file(
                 .get(LAST_MODIFIED)
                 .and_then(|v| v.to_str().ok())
                 .or(head_last_modified);
-            if let Some(ref tp) = temp_path
-                && temp_info.is_some()
-            {
+            if let (Some(tp), Some(t_info)) = (temp_path.as_ref(), temp_info.as_ref()) {
+                verify_temp_file_owner(tp, t_info, args.insecure_owner)?;
                 if let Some(expected) = expected_sha256 {
                     verify_sha256_file(tp, expected, args.quiet, dir_cache)?;
                 }
@@ -6325,7 +6777,7 @@ async fn download_file(
         if status.is_client_error() || status.is_server_error() {
             if args.content_on_error && !range_sent {
                 rl_tracker.record_response(
-                    url,
+                    &current_url,
                     &Method::GET,
                     status,
                     current_response.headers(),
@@ -6337,9 +6789,23 @@ async fn download_file(
                     );
                 }
             } else {
+                // Release reserved key in parallel mode before returning an error so
+                // retries or sibling jobs are not blocked by an uncommitted URL fallback.
+                if !*dest_touched
+                    && resolved_output.is_none()
+                    && let Some(shared) = shared_used_filenames
+                    && let Some(old_key) = initial_canonical_key.take()
+                {
+                    let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(prev_count) = prev_used_counter {
+                        map.insert(old_key, prev_count);
+                    } else {
+                        map.remove(&old_key);
+                    }
+                }
                 return Err(handle_error_response(
                     current_response,
-                    url,
+                    &current_url,
                     &Method::GET,
                     args,
                     rl_tracker,
@@ -6347,7 +6813,13 @@ async fn download_file(
                 .await);
             }
         } else {
-            rl_tracker.record_response(url, &Method::GET, status, current_response.headers(), args);
+            rl_tracker.record_response(
+                &current_url,
+                &Method::GET,
+                status,
+                current_response.headers(),
+                args,
+            );
         }
 
         // In -N mode without resume (or when non-206 200 OK is returned), replace from byte 0
@@ -6377,7 +6849,7 @@ async fn download_file(
             && etag_changed(expected_etag.as_deref(), get_etag.as_deref())
         {
             if cd_redirect_count >= MAX_REDIRECTS {
-                return Err(PermanentError::RemoteFileChanged(url.to_string()).into());
+                return Err(PermanentError::RemoteFileChanged(current_url.to_string()).into());
             }
             cd_redirect_count += 1;
             if !args.quiet {
@@ -6438,21 +6910,40 @@ async fn download_file(
             return Err(PermanentError::FileSizeExceedsLimit {
                 size: start_byte.saturating_add(rem),
                 max,
-                url: url.to_string(),
+                url: current_url.to_string(),
             }
             .into());
         }
 
+        let total_known = if status == StatusCode::PARTIAL_CONTENT {
+            current_response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_resp)
+                .and_then(|r| r.complete_length)
+                .or_else(|| content_length.map(|rem| start_byte.saturating_add(rem)))
+                .or(expected_length)
+        } else if status.is_success() {
+            content_length.or(expected_length)
+        } else {
+            expected_length
+        };
+        let effective_lm = get_last_modified.as_deref().or(head_last_modified);
+
+        let mut cd_renamed = false;
         if args.output.is_none() && !is_stdout && !output_pinned {
             let get_cd = current_response
                 .headers()
                 .get(CONTENT_DISPOSITION)
-                .and_then(|v| v.to_str().ok())
+                .map(|v| header_bytes_to_string(v.as_bytes()))
+                .as_deref()
                 .and_then(parse_content_disposition_header);
 
             if let Some(ref new_name) = get_cd
                 && *new_name != head_filename
             {
+                cd_renamed = true;
                 if args.debug {
                     eprintln!(
                         "[DEBUG] Content-Disposition changed on GET: '{head_filename}' -> '{new_name}'"
@@ -6488,6 +6979,13 @@ async fn download_file(
                     shared_used_filenames
                 {
                     let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(old_key) = initial_canonical_key.take() {
+                        if let Some(prev_count) = prev_used_counter {
+                            map.insert(old_key, prev_count);
+                        } else {
+                            map.remove(&old_key);
+                        }
+                    }
                     prev_used_counter = map.get(&unnumbered_new_path).copied();
                     let (rp, wr) =
                         resolve_unique_output_path(&output_path, args, &mut map, dir_cache)?;
@@ -6523,6 +7021,7 @@ async fn download_file(
                     canonical_key: unnumbered_new_path.clone(),
                     next_counter,
                 });
+                pending_pin = None;
                 initial_canonical_key = Some(unnumbered_new_path);
 
                 let old_temp = temp_path.clone();
@@ -6531,7 +7030,7 @@ async fn download_file(
                 if args.temp || force_temp_for_verify {
                     let parent = output_path.parent().unwrap_or(Path::new("."));
                     temp_path = Some(generate_deterministic_temp_filename(
-                        url,
+                        &current_url,
                         &final_filename,
                         parent,
                         args.tempnamelen,
@@ -6545,6 +7044,7 @@ async fn download_file(
                 if let Some(ref tp) = temp_path {
                     temp_info = stat_file_via_cache(tp, dir_cache)?;
                 }
+                deferred_local_eval = false;
 
                 if start_byte > 0
                     && let Some(old_tp) = old_temp.as_deref()
@@ -6565,22 +7065,6 @@ async fn download_file(
                     }
                 }
 
-                let total_known = if status == StatusCode::PARTIAL_CONTENT {
-                    current_response
-                        .headers()
-                        .get(CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_content_range_resp)
-                        .and_then(|r| r.complete_length)
-                        .or_else(|| content_length.map(|rem| start_byte.saturating_add(rem)))
-                        .or(expected_length)
-                } else if status.is_success() {
-                    content_length.or(expected_length)
-                } else {
-                    expected_length
-                };
-                let effective_lm = get_last_modified.as_deref().or(head_last_modified);
-
                 let (new_start_byte, new_force_truncate) = match evaluate_local_target(
                     &output_path,
                     temp_path.as_deref(),
@@ -6596,12 +7080,27 @@ async fn download_file(
                     LocalTargetAction::Proceed { start_byte: sb, force_truncate: ft } => (sb, ft),
                 };
 
+                // Carry learned total_known into expected_length so any retry sees the true size.
+                if total_known.is_some() {
+                    expected_length = total_known;
+                }
+
+                let size_matches_new = match (total_known, output_info.as_ref()) {
+                    (Some(exp_len), Some(out_info)) => {
+                        out_info.is_regular && out_info.size == exp_len
+                    },
+                    _ => true,
+                };
+                // Retry with If-Modified-Since only when server_mtime is unknown and
+                // size matches; when effective_lm is known or size mismatches, the
+                // current response must be downloaded directly.
                 let needs_ims_retry = args.newer
                     && !args.no_if_modified_since
                     && !force_no_ims
-                    && !args.resume
                     && new_start_byte == 0
                     && !ims_sent
+                    && effective_lm.is_none()
+                    && size_matches_new
                     && output_info.as_ref().is_some_and(|i| i.modified.is_some());
 
                 if new_start_byte != start_byte || needs_ims_retry {
@@ -6624,8 +7123,133 @@ async fn download_file(
             }
         }
 
+        if !cd_renamed && deferred_local_eval {
+            deferred_local_eval = false;
+            let unnumbered_output_path = output_path.clone();
+            let (resolved_path, was_renamed, next_counter) = if let Some(shared) =
+                shared_used_filenames
+            {
+                let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+                prev_used_counter = map.get(&unnumbered_output_path).copied();
+                let (rp, wr) = resolve_unique_output_path(&output_path, args, &mut map, dir_cache)?;
+                let nc = *map.get(&unnumbered_output_path).unwrap_or(&1);
+                (rp, wr, nc)
+            } else {
+                prev_used_counter = used_filenames.get(&unnumbered_output_path).copied();
+                let (rp, wr) =
+                    resolve_unique_output_path(&output_path, args, used_filenames, dir_cache)?;
+                let nc = *used_filenames.get(&unnumbered_output_path).unwrap_or(&1);
+                (rp, wr, nc)
+            };
+            if was_renamed && !args.quiet {
+                eprintln!(
+                    "Filename collision: '{}' -> '{}'",
+                    output_path.display(),
+                    resolved_path.display()
+                );
+            }
+            output_path = resolved_path;
+            if let Some(fname) = output_path.file_name().and_then(|s| s.to_str()) {
+                final_filename = fname.to_string();
+            }
+            pending_pin = Some(PinnedOutput {
+                output_path: output_path.clone(),
+                canonical_key: unnumbered_output_path.clone(),
+                next_counter,
+            });
+            initial_canonical_key = Some(unnumbered_output_path);
+
+            if args.temp || force_temp_for_verify {
+                let parent = output_path.parent().unwrap_or(Path::new("."));
+                temp_path = Some(generate_deterministic_temp_filename(
+                    &current_url,
+                    &final_filename,
+                    parent,
+                    args.tempnamelen,
+                    args.debug,
+                ));
+            }
+
+            check_path_before_open(&output_path, dir_cache)?;
+            output_info = stat_file_via_cache(&output_path, dir_cache)?;
+            if let Some(ref tp) = temp_path {
+                temp_info = stat_file_via_cache(tp, dir_cache)?;
+            }
+
+            let (new_start_byte, new_force_truncate) = match evaluate_local_target(
+                &output_path,
+                temp_path.as_deref(),
+                output_info.as_ref(),
+                temp_info.as_ref(),
+                args,
+                total_known,
+                effective_lm,
+                expected_sha256,
+                dir_cache,
+            )? {
+                LocalTargetAction::AlreadyComplete => return Ok(()),
+                LocalTargetAction::Proceed { start_byte: sb, force_truncate: ft } => (sb, ft),
+            };
+
+            if total_known.is_some() {
+                expected_length = total_known;
+            }
+
+            let size_matches_new = match (total_known, output_info.as_ref()) {
+                (Some(exp_len), Some(out_info)) => out_info.is_regular && out_info.size == exp_len,
+                _ => true,
+            };
+            let needs_ims_retry = args.newer
+                && !args.no_if_modified_since
+                && !force_no_ims
+                && new_start_byte == 0
+                && !ims_sent
+                && effective_lm.is_none()
+                && size_matches_new
+                && output_info.as_ref().is_some_and(|i| i.modified.is_some());
+
+            if new_start_byte != start_byte || needs_ims_retry {
+                if cd_redirect_count >= MAX_REDIRECTS {
+                    return Err(PermanentError::TooManyRedirects(MAX_REDIRECTS).into());
+                }
+                cd_redirect_count += 1;
+                start_byte = new_start_byte;
+                force_truncate = new_force_truncate;
+                continue;
+            }
+
+            force_truncate = new_force_truncate;
+        } else if !cd_renamed
+            && args.newer
+            && !is_stdout
+            && status == StatusCode::OK
+            && let (Some(out_info), Some(lm_str)) = (output_info.as_ref(), effective_lm)
+            && let (Some(server_time), Some(local_mtime)) =
+                (parse_http_date(lm_str), out_info.modified)
+            && server_time <= local_mtime
+            && out_info.is_regular
+            && total_known.is_some_and(|t| out_info.size == t)
+        {
+            // HEAD omitted Last-Modified/Content-Length (or failed non-405) and server
+            // replied 200 OK; skip before truncating/overwriting.
+            if !args.quiet {
+                eprintln!(
+                    "Server file is not newer than local file '{}', skipping.",
+                    output_path.display()
+                );
+            }
+            if let Some(expected) = expected_sha256 {
+                verify_sha256_file(&output_path, expected, args.quiet, dir_cache)?;
+            }
+            return Ok(());
+        }
+
         response = current_response;
         break;
+    }
+
+    if resolved_output.is_none() {
+        *resolved_output = pending_pin.take();
     }
 
     let effective_last_modified = get_last_modified.as_deref().or(head_last_modified);
@@ -6665,8 +7289,22 @@ async fn download_file(
     if args.newer && output_info.is_some() {
         effective_args.overwrite = true;
     }
-    if force_temp_for_verify {
+    // Automatically use atomic temp-file replacement when `--overwrite -N` replaces an
+    // existing local file from byte 0 (preserving in-place resume when `-c` resumes at > 0).
+    let auto_temp_for_overwrite_newer =
+        args.overwrite && args.newer && output_info.is_some() && start_byte == 0;
+    if force_temp_for_verify || auto_temp_for_overwrite_newer {
         effective_args.temp = true;
+        if temp_path.is_none() {
+            let parent = output_path.parent().unwrap_or(Path::new("."));
+            temp_path = Some(generate_deterministic_temp_filename(
+                &current_url,
+                &final_filename,
+                parent,
+                args.tempnamelen,
+                args.debug,
+            ));
+        }
     }
 
     *dest_touched = true;
