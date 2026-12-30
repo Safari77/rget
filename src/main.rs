@@ -1,4 +1,3 @@
-#![allow(clippy::too_many_arguments)]
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 Sami Farin
 
@@ -41,10 +40,11 @@
 //     You should have received a copy of the GNU General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{HashMap, HashSet},
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
     fs::{self, File},
-    io::{BufRead, BufReader, BufWriter, ErrorKind, IsTerminal, Read, Write},
+    io::{BufWriter, ErrorKind, IsTerminal, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     process::ExitCode,
@@ -86,7 +86,7 @@ use shake::{
     digest::{ExtendableOutput, Update, XofReader},
 };
 use tokio::{
-    io::{AsyncWrite, AsyncWriteExt, BufWriter as TokBufWriter},
+    io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufWriter as TokBufWriter},
     time::{Instant, sleep},
 };
 use tokio_stream::StreamExt;
@@ -292,6 +292,7 @@ struct ResolvedTarget {
 /// RAII guard that registers `(temp_path, Dir)` in `CURRENT_TEMP_PATHS` for the
 /// signal handler and guarantees it is cleared on all return paths (including `?`
 /// errors and panics).
+#[must_use = "dropping TempPathGuard immediately unregisters the temp file from signal cleanup"]
 struct TempPathGuard {
     key: Option<PathBuf>,
 }
@@ -300,7 +301,8 @@ impl TempPathGuard {
     fn arm(pinned_dir: Option<Dir>, temp_path: &Path) -> Self {
         let key = pinned_dir.map(|d| {
             let path = temp_path.to_path_buf();
-            let mut guard = CURRENT_TEMP_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard =
+                CURRENT_TEMP_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.insert(path.clone(), d);
             path
         });
@@ -311,7 +313,8 @@ impl TempPathGuard {
 impl Drop for TempPathGuard {
     fn drop(&mut self) {
         if let Some(ref key) = self.key {
-            let mut guard = CURRENT_TEMP_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard =
+                CURRENT_TEMP_PATHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.remove(key);
         }
     }
@@ -467,8 +470,8 @@ fn classify_exit_code(err: &anyhow::Error) -> u8 {
                 | PermanentError::JsonHashMissing(_)
                 | PermanentError::JsonHashUnsupportedAlgo(_)
                 | PermanentError::JsonHashInvalidFormat { .. } => EXIT_CHECKSUM,
-                PermanentError::CaFileError(_) => EXIT_TLS_CERT_VERIFY,
-                PermanentError::ClientCertError(_) => EXIT_TLS_HANDSHAKE,
+                PermanentError::CaFileError { .. } => EXIT_TLS_CERT_VERIFY,
+                PermanentError::ClientCertError { .. } => EXIT_TLS_HANDSHAKE,
                 PermanentError::NoSafeIpv4(_)
                 | PermanentError::NoSafeIpv6(_)
                 | PermanentError::NoSafePublicIp(_) => EXIT_HOST_DNS,
@@ -482,8 +485,8 @@ fn classify_exit_code(err: &anyhow::Error) -> u8 {
                 | PermanentError::ProxyIpPolicyConflict(_)
                 | PermanentError::InsecureUrl(_)
                 | PermanentError::UnsupportedScheme(_)
-                | PermanentError::ClientBuilderError(_)
-                | PermanentError::NetrcError(_) => EXIT_CLI_OR_CONFIG,
+                | PermanentError::ClientBuilderError { .. }
+                | PermanentError::NetrcError { .. } => EXIT_CLI_OR_CONFIG,
                 PermanentError::FileAlreadyExists(_)
                 | PermanentError::TruncatedFilenameExists(_)
                 | PermanentError::FilenameTooLong
@@ -555,345 +558,238 @@ fn classify_exit_code(err: &anyhow::Error) -> u8 {
     1
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PermanentError {
     // Size limits
+    #[error("File size ({}) exceeds limit ({}) for {}", HumanBytes(*.size), HumanBytes(*.max), terminal_safe(.url))]
     FileSizeExceedsLimit { size: u64, max: u64, url: String },
+    #[error("Download exceeded maximum allowed size ({})", HumanBytes(*.max))]
     DownloadExceedsLimit { max: u64 },
 
     // File conflicts
+    #[error("File '{}' already exists. Use --continue to resume or --overwrite to replace, --newer to download if newer, or --multiple-copies (possibly with --keep-extension) to download into different files.", .0.display())]
     FileAlreadyExists(PathBuf),
+    #[error("Truncated filename '{}' already exists. Use --overwrite to replace or --multiple-copies to save with a different name.", .0.display())]
     TruncatedFilenameExists(PathBuf),
+    #[error("Filename too long and cannot be truncated")]
     FilenameTooLong,
+    #[error("Refusing to write to symlink: '{}'", .0.display())]
     IsASymlink(PathBuf),
 
     // URL/scheme/TLS builder errors
+    #[error("Refusing insecure HTTP URL: {}. Use --allow-http to allow.", terminal_safe(.0))]
     InsecureUrl(String),
+    #[error("Unsupported URL scheme: {0}")]
     UnsupportedScheme(String),
-    ClientBuilderError(String),
+    #[error("Failed to initialize HTTP client: {message}")]
+    ClientBuilderError {
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
 
     // DNS resolution (user config mismatch)
+    #[error("Could not resolve '{0}' to a safe IPv4 address")]
     NoSafeIpv4(String),
+    #[error("Could not resolve '{0}' to a safe IPv6 address")]
     NoSafeIpv6(String),
+    #[error("Could not resolve '{0}' to a safe public IP")]
     NoSafePublicIp(String),
 
     // A proxy is configured through the environment, but the IP-level policy
     // flags (--no-private-ips, -4, -6) cannot be enforced through a proxy
+    #[error(
+        "A proxy is configured in the environment (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY), but {0} cannot be enforced through a proxy because the proxy resolves names and connects on its own. Use --no-proxy to connect directly, or unset the proxy variables."
+    )]
     ProxyIpPolicyConflict(String),
 
     // Server misbehavior (won't change on retry)
+    #[error("Too many redirects (maximum: {0})")]
     TooManyRedirects(usize),
+    #[error("Redirect ({status}) not followed (--no-redirect). Target: {}", terminal_safe(.location))]
     RedirectDisallowed { status: u16, location: String },
+    #[error("Cross-host redirect ({status}) blocked by --same-host-redirect: {} -> {}", terminal_safe(.from), terminal_safe(.to))]
     CrossHostRedirect { status: u16, from: String, to: String },
+    #[error(
+        "Content-Range mismatch: requested byte {requested}, server returned byte {received}. Aborting to prevent file corruption."
+    )]
     ContentRangeMismatch { requested: u64, received: u64 },
+    #[error("Remote file '{}' kept changing mid-download (ETag mismatch). Aborting to prevent file corruption.", terminal_safe(.0))]
     RemoteFileChanged(String),
+    #[error("Server returned redirect ({0}) but no Location header")]
     RedirectWithoutLocation(u16),
+    #[error("Server returned redirect on GET ({status}) with manual-redirects disabled. Redirect target: {}", terminal_safe(.location))]
     RedirectOnGet { status: u16, location: String },
 
     // HTTP errors (4xx = permanent, 5xx = transient)
+    #[error("Download failed with HTTP status: {0}")]
     HttpClientError(u16), /* any HTTP error status; 5xx and 429 are transient (see is_permanent_error) */
+    #[error("{}", format_rate_limited(*.status, *.wait, .problem_detail.as_deref()))]
     HttpRateLimited { status: u16, wait: Option<Duration>, problem_detail: Option<String> },
 
     // TOCTOU: file appeared during download
+    #[error("File '{}' appeared during download (TOCTOU race). Use --overwrite to replace or --multiple-copies to save with a different name.", .0.display())]
     FileAppearedDuringDownload(PathBuf),
 
     // Arguments
+    #[error("{0}")]
     InvalidArguments(String),
 
     // Device type errors - block and char devices are not allowed
+    #[error("Refusing to write to block device: '{}'", .0.display())]
     BlockDeviceNotAllowed(PathBuf),
+    #[error("Refusing to write to character device: '{}'", .0.display())]
     CharDeviceNotAllowed(PathBuf),
 
-    // Owner verification - file must be owned by current user when appending
+    // Owner verification - file must be owned by current user when opening preexisting files
+    #[error("File '{}' owner mismatch: expected UID {expected_uid}, got UID {actual_uid}. Use --insecure-owner to allow.", .path.display())]
     FileOwnerMismatch { path: PathBuf, expected_uid: u32, actual_uid: u32 },
 
     // --cert and --key
-    ClientCertError(String),
+    #[error("Client certificate/key error: {message}")]
+    ClientCertError {
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
 
     // --cafile
-    CaFileError(String),
+    #[error("CA certificate file error: {message}")]
+    CaFileError {
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
 
     // --netrc / --netrc-file
-    NetrcError(String),
+    #[error("netrc error: {message}")]
+    NetrcError {
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
 
     // Stdout safety
+    #[error("{}", format_binary_to_terminal(.0.as_deref()))]
     BinaryToTerminal(Option<String>),
 
     // -N / --newer related
+    #[error("--no-if-modified-since can only be used with -N (--newer)")]
     NoIfModifiedSinceWithoutNewer,
+    #[error("--keep-extension can only be used with --multiple-copies")]
     KeepExtensionWithoutMultipleCopies,
 
     // --output-dir related
+    #[error("Output directory '{}' does not exist (will not create it automatically)", .0.display())]
     OutputDirNotFound(PathBuf),
+    #[error("Output path '{}' is not a directory", .0.display())]
     OutputDirNotADirectory(PathBuf),
 
     // --json-parse related
+    #[error("--json-parse requires Content-Type: application/json but got: {0}")]
     JsonContentTypeExpected(String),
-    JsonParseError(String),
+    #[error("Failed to parse JSON response: {message}")]
+    JsonParseError {
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+    #[error("JSON path expression error: {0}")]
     JsonPathError(String),
+    #[error("No download URLs were extracted from JSON (after filtering)")]
     JsonNoUrlsExtracted,
+    #[error(
+        "--json-url-field extracted {urls} URLs but --json-hash-field extracted {hashes} hashes (must be equal)"
+    )]
     JsonUrlHashCountMismatch { urls: usize, hashes: usize },
+    #[error(
+        "--json-url-field extracted {urls} URLs but --json-name-field extracted {names} names (must be equal)"
+    )]
     JsonUrlNameCountMismatch { urls: usize, names: usize },
+    #[error(
+        "--json-url-field extracted {urls} URLs but --json-size-field extracted {sizes} sizes (must be equal)"
+    )]
     JsonUrlSizeCountMismatch { urls: usize, sizes: usize },
+    #[error("--json-verify-hash: no hash found in JSON for file '{}'", terminal_safe(.0))]
     JsonHashMissing(String),
+    #[error("SHA256 verification FAILED for '{file}': expected {expected} got {actual}")]
     JsonHashMismatch { file: String, expected: String, actual: String },
+    #[error("Unsupported hash algorithm in JSON digest field: '{}' (only sha256 supported)", terminal_safe(.0))]
     JsonHashUnsupportedAlgo(String),
+    #[error("--json-verify-hash: unparseable digest field {digest:?} for {}", terminal_safe(.url))]
     JsonHashInvalidFormat { url: String, digest: String },
+    #[error("--json-verify-hash requires --json-hash-field")]
     JsonVerifyHashWithoutHashField,
+    #[error("--json-parse requires --json-url-field")]
     JsonUrlFieldRequired,
+    #[error(
+        "JSON download mode: {failed} of {total} downloads failed (per-entry retries already exhausted)"
+    )]
     JsonDownloadsFailed { failed: usize, total: usize },
 }
 
-impl std::fmt::Display for PermanentError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::FileSizeExceedsLimit { size, max, url } => {
-                write!(
-                    f,
-                    "File size ({}) exceeds limit ({}) for {}",
-                    HumanBytes(*size),
-                    HumanBytes(*max),
-                    url
-                )
-            },
-            Self::DownloadExceedsLimit { max } => {
-                write!(f, "Download exceeded maximum allowed size ({})", HumanBytes(*max))
-            },
-            Self::FileAlreadyExists(path) => {
-                write!(
-                    f,
-                    "File '{}' already exists. Use --continue to resume or --overwrite to replace, --newer to download if newer, or --multiple-copies (possibly with --keep-extension) to download into different files.",
-                    path.display()
-                )
-            },
-            Self::TruncatedFilenameExists(path) => {
-                write!(
-                    f,
-                    "Truncated filename '{}' already exists. Use --overwrite to replace or --multiple-copies to save with a different name.",
-                    path.display()
-                )
-            },
-            Self::FilenameTooLong => {
-                write!(f, "Filename too long and cannot be truncated")
-            },
-            Self::IsASymlink(path) => {
-                write!(f, "Refusing to write to symlink: '{}'", path.display())
-            },
-            Self::InsecureUrl(url) => {
-                write!(f, "Refusing insecure HTTP URL: {url}. Use --insecure to allow.")
-            },
-            Self::ClientBuilderError(msg) => write!(f, "Failed to initialize HTTP client: {msg}"),
-            Self::UnsupportedScheme(scheme) => {
-                write!(f, "Unsupported URL scheme: {scheme}")
-            },
-            Self::NoSafeIpv4(host) => {
-                write!(f, "Could not resolve '{host}' to a safe IPv4 address")
-            },
-            Self::NoSafeIpv6(host) => {
-                write!(f, "Could not resolve '{host}' to a safe IPv6 address")
-            },
-            Self::NoSafePublicIp(host) => {
-                write!(f, "Could not resolve '{host}' to a safe public IP")
-            },
-            Self::ProxyIpPolicyConflict(flags) => {
-                write!(
-                    f,
-                    "A proxy is configured in the environment (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY), but {flags} cannot be enforced through a proxy because the proxy resolves names and connects on its own. Use --no-proxy to connect directly, or unset the proxy variables."
-                )
-            },
-            Self::TooManyRedirects(max) => {
-                write!(f, "Too many redirects (maximum: {max})")
-            },
-            Self::RedirectDisallowed { status, location } => {
-                write!(
-                    f,
-                    "Redirect ({status}) not followed (--no-redirect). Target: {}",
-                    terminal_safe(location)
-                )
-            },
-            Self::CrossHostRedirect { status, from, to } => {
-                write!(
-                    f,
-                    "Cross-host redirect ({status}) blocked by --same-host-redirect: {} -> {}",
-                    terminal_safe(from),
-                    terminal_safe(to)
-                )
-            },
-            Self::ContentRangeMismatch { requested, received } => {
-                write!(
-                    f,
-                    "Content-Range mismatch: requested byte {requested}, server returned byte {received}. Aborting to prevent file corruption."
-                )
-            },
-            Self::RemoteFileChanged(url) => {
-                write!(
-                    f,
-                    "Remote file '{}' kept changing mid-download (ETag mismatch). Aborting to prevent file corruption.",
-                    terminal_safe(url)
-                )
-            },
-            Self::RedirectWithoutLocation(status) => {
-                write!(f, "Server returned redirect ({status}) but no Location header")
-            },
-            Self::RedirectOnGet { status, location } => {
-                write!(
-                    f,
-                    "Server returned redirect on GET ({status}) with manual-redirects disabled. Redirect target: {location}"
-                )
-            },
-            Self::HttpClientError(status) => {
-                write!(f, "Download failed with HTTP status: {status}")
-            },
-            Self::HttpRateLimited { status, wait, problem_detail } => {
-                write!(f, "Download throttled with HTTP status: {status}")?;
-                if let Some(w) = wait {
-                    write!(f, " (retry after {}s)", w.as_secs())?;
-                }
-                if let Some(detail) = problem_detail {
-                    write!(f, " [{detail}]")?;
-                }
-                Ok(())
-            },
-            Self::FileAppearedDuringDownload(path) => {
-                write!(
-                    f,
-                    "File '{}' appeared during download (TOCTOU race). Use --overwrite to replace or --multiple-copies to save with a different name.",
-                    path.display()
-                )
-            },
-            Self::InvalidArguments(msg) => {
-                write!(f, "{msg}")
-            },
-            Self::BlockDeviceNotAllowed(path) => {
-                write!(f, "Refusing to write to block device: '{}'", path.display())
-            },
-            Self::CharDeviceNotAllowed(path) => {
-                write!(f, "Refusing to write to character device: '{}'", path.display())
-            },
-            Self::FileOwnerMismatch { path, expected_uid, actual_uid } => {
-                write!(
-                    f,
-                    "File '{}' owner mismatch: expected UID {}, got UID {}. Use --insecure-owner to allow.",
-                    path.display(),
-                    expected_uid,
-                    actual_uid
-                )
-            },
-            Self::ClientCertError(msg) => {
-                write!(f, "Client certificate/key error: {msg}")
-            },
-            Self::CaFileError(msg) => {
-                write!(f, "CA certificate file error: {msg}")
-            },
-            Self::NetrcError(msg) => {
-                write!(f, "netrc error: {msg}")
-            },
-            Self::BinaryToTerminal(ct) => {
-                if let Some(ct) = ct {
-                    write!(
-                        f,
-                        "Refusing to write binary data (Content-Type: {ct}) to terminal. Use shell redirection (>) or --output."
-                    )
-                } else {
-                    write!(
-                        f,
-                        "Refusing to write data (Content-Type: unknown) to terminal. Use shell redirection (>) or --output."
-                    )
-                }
-            },
-            Self::NoIfModifiedSinceWithoutNewer => {
-                write!(f, "--no-if-modified-since can only be used with -N (--newer)")
-            },
-            Self::KeepExtensionWithoutMultipleCopies => {
-                write!(f, "--keep-extension can only be used with --multiple-copies")
-            },
-            Self::OutputDirNotFound(path) => {
-                write!(
-                    f,
-                    "Output directory '{}' does not exist (will not create it automatically)",
-                    path.display()
-                )
-            },
-            Self::OutputDirNotADirectory(path) => {
-                write!(f, "Output path '{}' is not a directory", path.display())
-            },
-            Self::JsonContentTypeExpected(actual) => {
-                write!(f, "--json-parse requires Content-Type: application/json but got: {actual}")
-            },
-            Self::JsonParseError(msg) => {
-                write!(f, "Failed to parse JSON response: {msg}")
-            },
-            Self::JsonPathError(msg) => {
-                write!(f, "JSON path expression error: {msg}")
-            },
-            Self::JsonNoUrlsExtracted => {
-                write!(f, "No download URLs were extracted from JSON (after filtering)")
-            },
-            Self::JsonUrlHashCountMismatch { urls, hashes } => {
-                write!(
-                    f,
-                    "--json-url-field extracted {urls} URLs but --json-hash-field extracted {hashes} hashes (must be equal)"
-                )
-            },
-            Self::JsonUrlNameCountMismatch { urls, names } => {
-                write!(
-                    f,
-                    "--json-url-field extracted {urls} URLs but --json-name-field extracted {names} names (must be equal)"
-                )
-            },
-            Self::JsonUrlSizeCountMismatch { urls, sizes } => {
-                write!(
-                    f,
-                    "--json-url-field extracted {urls} URLs but --json-size-field extracted {sizes} sizes (must be equal)"
-                )
-            },
-            Self::JsonHashMissing(file) => {
-                // 'file' is a URL taken from server-supplied JSON: neutralize
-                // terminal escape sequences before printing it.
-                write!(
-                    f,
-                    "--json-verify-hash: no hash found in JSON for file '{}'",
-                    terminal_safe(file)
-                )
-            },
-            Self::JsonHashMismatch { file, expected, actual } => {
-                write!(
-                    f,
-                    "SHA256 verification FAILED for '{file}': expected {expected} got {actual}"
-                )
-            },
-            Self::JsonHashUnsupportedAlgo(algo) => {
-                write!(
-                    f,
-                    "Unsupported hash algorithm in JSON digest field: '{}' (only sha256 supported)",
-                    terminal_safe(algo)
-                )
-            },
-            Self::JsonVerifyHashWithoutHashField => {
-                write!(f, "--json-verify-hash requires --json-hash-field")
-            },
-            Self::JsonUrlFieldRequired => {
-                write!(f, "--json-parse requires --json-url-field")
-            },
-            Self::JsonHashInvalidFormat { url, digest } => {
-                write!(
-                    f,
-                    "--json-verify-hash: unparseable digest field {:?} for {}",
-                    digest,
-                    terminal_safe(url)
-                )
-            },
-            Self::JsonDownloadsFailed { failed, total } => {
-                write!(
-                    f,
-                    "JSON download mode: {failed} of {total} downloads failed (per-entry retries already exhausted)"
-                )
-            },
-        }
+fn format_rate_limited(
+    status: u16,
+    wait: Option<Duration>,
+    problem_detail: Option<&str>,
+) -> String {
+    let mut out = format!("Download throttled with HTTP status: {status}");
+    if let Some(w) = wait {
+        let _ = write!(out, " (retry after {}s)", w.as_secs());
+    }
+    if let Some(detail) = problem_detail {
+        let _ = write!(out, " [{detail}]");
+    }
+    out
+}
+
+fn format_binary_to_terminal(ct: Option<&str>) -> String {
+    if let Some(ct) = ct {
+        format!(
+            "Refusing to write binary data (Content-Type: {ct}) to terminal. Use shell redirection (>) or --output."
+        )
+    } else {
+        "Refusing to write data (Content-Type: unknown) to terminal. Use shell redirection (>) or --output."
+            .to_string()
     }
 }
 
-impl std::error::Error for PermanentError {}
+impl PermanentError {
+    fn client_builder(
+        message: impl Into<String>,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Self::ClientBuilderError { message: message.into(), source }
+    }
+
+    fn client_cert(
+        message: impl Into<String>,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Self::ClientCertError { message: message.into(), source }
+    }
+
+    fn ca_file(
+        message: impl Into<String>,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Self::CaFileError { message: message.into(), source }
+    }
+
+    fn netrc(
+        message: impl Into<String>,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Self::NetrcError { message: message.into(), source }
+    }
+
+    fn json_parse(
+        message: impl Into<String>,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Self::JsonParseError { message: message.into(), source }
+    }
+}
 
 /// Maximum number of redirects to follow
 const MAX_REDIRECTS: usize = 20;
@@ -904,6 +800,19 @@ const BUFFER_SIZE: usize = 1024 * 1024;
 /// parsed fully in memory, so it must be bounded regardless of --max-size
 /// (--max-size tightens this cap further when it is smaller).
 const MAX_JSON_BODY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum number of URL entries accepted from a single JSON manifest.
+const MAX_JSON_ENTRIES: usize = 10_000;
+
+/// Maximum number of cached `reqwest::Client` instances kept in memory.
+const MAX_CLIENT_CACHE_ENTRIES: usize = 64;
+
+/// Maximum size in bytes of an on-disk `hsts.json` database file read at startup.
+const MAX_HSTS_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Upper bound in seconds for `--timeout` and `--min-speed` windows (1 year),
+/// staying safely below OS `Instant` and Tokio timer wheel overflow limits.
+const MAX_TIMEOUT_SECS: u64 = 365 * 24 * 60 * 60;
 
 /// Default personalization string if config file doesn't exist
 const DEFAULT_PERSONALIZATION: &str = "rget-default-key-v1";
@@ -1067,21 +976,27 @@ fn parse_window_duration(raw: &str) -> Result<Duration, String> {
     if value == 0 {
         return Err("window duration must be greater than 0".to_string());
     }
-    match unit.to_ascii_lowercase().as_str() {
-        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
-            Ok(Duration::from_millis(value))
-        },
-        "" | "s" | "sec" | "secs" | "second" | "seconds" => Ok(Duration::from_secs(value)),
+    let dur = match unit.to_ascii_lowercase().as_str() {
+        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => Duration::from_millis(value),
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => Duration::from_secs(value),
         "m" | "min" | "mins" | "minute" | "minutes" => value
             .checked_mul(60)
             .map(Duration::from_secs)
-            .ok_or_else(|| format!("window duration overflows: '{raw}'")),
-        "h" | "hr" | "hrs" | "hour" | "hours" => value
-            .checked_mul(3600)
-            .map(Duration::from_secs)
-            .ok_or_else(|| format!("window duration overflows: '{raw}'")),
-        other => Err(format!("unknown duration unit '{other}'")),
+            .ok_or_else(|| format!("window duration overflows: '{raw}'"))?,
+        "h" | "hr" | "hrs" | "hour" | "hours" => {
+            value
+                .checked_mul(3600)
+                .map(Duration::from_secs)
+                .ok_or_else(|| format!("window duration overflows: '{raw}'"))?
+        },
+        other => return Err(format!("unknown duration unit '{other}'")),
+    };
+    if dur > Duration::from_secs(MAX_TIMEOUT_SECS) {
+        return Err(format!(
+            "window duration exceeds maximum allowed ({MAX_TIMEOUT_SECS}s): '{raw}'"
+        ));
     }
+    Ok(dur)
 }
 
 /// Parse a slow-drip rule in `BYTES/WINDOW` form, e.g. `100 KiB/42 seconds`.
@@ -1094,8 +1009,37 @@ fn parse_min_speed(spec: &str) -> Result<SlowDripRule, String> {
     Ok(SlowDripRule { min_bytes, window })
 }
 
+/// Parse an octal Unix file permission mode (`0..=7777`) once at the CLI boundary.
+fn parse_filemode(raw: &str) -> Result<u32, String> {
+    match u32::from_str_radix(raw, 8) {
+        Ok(m) if m <= 0o7777 => Ok(m),
+        _ => Err(format!("Invalid file mode: '{raw}' (expect octal digits 0-7, value <= 7777)")),
+    }
+}
+
+/// Validated TLS protocol version restriction derived from CLI flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TlsVersionPolicy {
+    Default,
+    Tls12Only,
+    Tls13Only,
+}
+
+/// Validated HTTP protocol version restriction derived from CLI flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpVersionPolicy {
+    Auto,
+    Http1_1,
+    Http2,
+    Http3,
+}
+
 /// Secure file downloader - works like wget
 #[derive(Parser, Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag definition; mutually exclusive groups are validated via typed enum accessors"
+)]
 #[command(name = env!("CARGO_PKG_NAME"), author, version = VERSION_MESSAGE, about, long_about = None)]
 struct Args {
     /// URL(s) to download
@@ -1115,8 +1059,19 @@ struct Args {
     )]
     output_dir: Option<String>,
 
-    /// Allow insecure connections (HTTP and invalid certificates)
-    #[arg(long = "insecure", help = "Allow insecure HTTP and invalid certificates")]
+    /// Allow plaintext http:// URLs while keeping strict TLS verification for https://
+    #[arg(
+        long = "allow-http",
+        help = "Allow plaintext http:// URLs (keeps strict TLS verification for https://)"
+    )]
+    allow_http: bool,
+
+    /// Disable TLS certificate and hostname verification (incompatible with --cafile)
+    #[arg(
+        long = "insecure",
+        conflicts_with = "cafile",
+        help = "Disable TLS certificate and hostname verification (incompatible with --cafile)"
+    )]
     insecure: bool,
 
     /// Disable system proxy detection
@@ -1207,9 +1162,21 @@ struct Args {
     #[arg(short = 'v', long = "verbose", conflicts_with = "quiet")]
     verbose: bool,
 
-    /// Debug output (implies --verbose, shows internal details)
-    #[arg(long = "debug", conflicts_with = "quiet", help = "Debug output (implies --verbose)")]
+    /// Debug output (implies --verbose, shows internal details with secrets redacted)
+    #[arg(
+        long = "debug",
+        conflicts_with = "quiet",
+        help = "Debug output (implies --verbose; secrets are printed as [Redacted])"
+    )]
     debug: bool,
+
+    /// Debug output including secrets (implies --debug; prints unredacted keys, headers, and URL tokens)
+    #[arg(
+        long = "debug-secrets",
+        conflicts_with = "quiet",
+        help = "Debug output including unredacted secrets (implies --debug)"
+    )]
+    debug_secrets: bool,
 
     /// Maximum file size to download in bytes
     #[arg(long = "max-size")]
@@ -1223,8 +1190,8 @@ struct Args {
     #[arg(
         long = "timeout",
         default_value_t = 300,
-        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(1..),
-        help = "Timeout in seconds (connection establishment + stalled reads, must be >= 1)"
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(1..=MAX_TIMEOUT_SECS),
+        help = "Timeout in seconds (connection establishment + stalled reads, must be 1..=31536000)"
     )]
     timeout: u64,
 
@@ -1304,8 +1271,12 @@ struct Args {
     insecure_owner: bool,
 
     /// Set file permissions (octal, e.g. 644). Default: based on umask.
-    #[arg(long = "filemode", help = "Set file permissions (octal, e.g. 644)")]
-    filemode: Option<String>,
+    #[arg(
+        long = "filemode",
+        value_parser = parse_filemode,
+        help = "Set file permissions (octal, e.g. 644)"
+    )]
+    filemode: Option<u32>,
 
     /// Client certificate file (PEM) for Mutual TLS
     #[arg(long = "cert", requires = "key", help = "Client certificate file (PEM) for Mutual TLS")]
@@ -1454,6 +1425,53 @@ struct Args {
     json_verify_hash: bool,
 }
 
+impl Args {
+    fn tls_version_policy(&self) -> Result<TlsVersionPolicy> {
+        match (self.tls12, self.tls13) {
+            (true, true) => bail!("--tls12 and --tls13 cannot be used together"),
+            (true, false) => Ok(TlsVersionPolicy::Tls12Only),
+            (false, true) => Ok(TlsVersionPolicy::Tls13Only),
+            (false, false) => Ok(TlsVersionPolicy::Default),
+        }
+    }
+
+    fn http_version_policy(&self) -> Result<HttpVersionPolicy> {
+        let selected = u8::from(self.http1_1) + u8::from(self.http2) + u8::from(self.http3);
+        if selected > 1 {
+            bail!("--http1.1, --http2, and --http3 cannot be used together");
+        }
+        if self.http3 && self.tls12 {
+            bail!("--http3 requires TLS 1.3 and cannot be used with --tls12");
+        }
+        if self.http3 {
+            Ok(HttpVersionPolicy::Http3)
+        } else if self.http2 {
+            Ok(HttpVersionPolicy::Http2)
+        } else if self.http1_1 {
+            Ok(HttpVersionPolicy::Http1_1)
+        } else {
+            Ok(HttpVersionPolicy::Auto)
+        }
+    }
+}
+
+/// Evict soonest-expiring HSTS entries until `map.len() <= MAX_HSTS_ENTRIES`.
+fn enforce_hsts_cap(map: &mut HstsMap, keep_host: Option<&str>) {
+    if map.len() <= MAX_HSTS_ENTRIES {
+        return;
+    }
+    let excess = map.len() - MAX_HSTS_ENTRIES;
+    let mut by_expiry: Vec<(String, u64)> = map
+        .iter()
+        .filter(|(k, _)| keep_host.is_none_or(|kh| k.as_str() != kh))
+        .map(|(k, v)| (k.clone(), v.expiry))
+        .collect();
+    by_expiry.sort_by_key(|(_, e)| *e);
+    for (k, _) in by_expiry.into_iter().take(excess) {
+        map.remove(&k);
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct HstsEntry {
     expiry: u64, // Unix timestamp
@@ -1470,15 +1488,102 @@ fn get_default_hsts_path() -> PathBuf {
 }
 
 fn load_hsts_db(path: &Path) -> HstsMap {
-    let Ok(file) = File::open(path) else { return HashMap::new() };
-    let reader = BufReader::new(file);
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{FileType, Mode, OFlags, fstat, open};
+
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let fd = match open(path, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return HashMap::new(),
+            Err(e) => {
+                eprintln!(
+                    "Warning: Failed to open HSTS cache '{}', starting fresh. Error: {}",
+                    path.display(),
+                    std::io::Error::from(e)
+                );
+                return HashMap::new();
+            },
+        };
+        let stat = match fstat(&fd) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "Warning: Failed to stat HSTS cache '{}', starting fresh. Error: {}",
+                    path.display(),
+                    std::io::Error::from(e)
+                );
+                return HashMap::new();
+            },
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            eprintln!(
+                "Warning: Refusing non-regular HSTS cache '{}', starting fresh.",
+                path.display()
+            );
+            return HashMap::new();
+        }
+        File::from(fd)
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return HashMap::new(),
+            Err(e) => {
+                eprintln!(
+                    "Warning: Failed to open HSTS cache '{}', starting fresh. Error: {}",
+                    path.display(),
+                    e
+                );
+                return HashMap::new();
+            },
+        };
+        match file.metadata() {
+            Ok(meta) if meta.is_file() => file,
+            Ok(_) => {
+                eprintln!(
+                    "Warning: Refusing non-regular HSTS cache '{}', starting fresh.",
+                    path.display()
+                );
+                return HashMap::new();
+            },
+            Err(e) => {
+                eprintln!(
+                    "Warning: Failed to stat HSTS cache '{}', starting fresh. Error: {}",
+                    path.display(),
+                    e
+                );
+                return HashMap::new();
+            },
+        }
+    };
+
+    let mut raw = Vec::new();
+    if let Err(e) = file.take(MAX_HSTS_FILE_BYTES + 1).read_to_end(&mut raw) {
+        eprintln!(
+            "Warning: Failed to read HSTS cache '{}', starting fresh. Error: {}",
+            path.display(),
+            e
+        );
+        return HashMap::new();
+    }
+    if raw.len() as u64 > MAX_HSTS_FILE_BYTES {
+        eprintln!(
+            "Warning: HSTS cache '{}' exceeds maximum allowed size ({MAX_HSTS_FILE_BYTES} bytes), starting fresh.",
+            path.display()
+        );
+        return HashMap::new();
+    }
 
     // Parse JSON
-    match serde_json::from_reader::<_, HstsMap>(reader) {
+    match serde_json::from_slice::<HstsMap>(&raw) {
         Ok(mut map) => {
-            // Prune expired entries immediately on load
+            // Prune expired entries immediately on load and enforce the entry cap
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             map.retain(|_, entry| entry.expiry > now);
+            enforce_hsts_cap(&mut map, None);
             map
         },
         Err(e) => {
@@ -1514,12 +1619,14 @@ fn try_hsts_upgrade(url: &mut Url, hsts_db: &HstsMap, args: &Args) -> Result<boo
             // Both setters are fallible (e.g. cannot-be-a-base URLs): failing
             // silently must NOT leave the request on http://, so error out.
             if url.port() == Some(80) {
+                let display_url = redact_url(url, args.debug_secrets).into_owned();
                 url.set_port(Some(443)).map_err(|()| {
-                    anyhow::anyhow!("HSTS upgrade: cannot set port 443 on '{url}'")
+                    anyhow::anyhow!("HSTS upgrade: cannot set port 443 on '{display_url}'")
                 })?;
             }
+            let display_url = redact_url(url, args.debug_secrets).into_owned();
             url.set_scheme("https").map_err(|()| {
-                anyhow::anyhow!("HSTS upgrade: cannot set scheme to https on '{url}'")
+                anyhow::anyhow!("HSTS upgrade: cannot set scheme to https on '{display_url}'")
             })?;
             return Ok(true);
         }
@@ -1528,11 +1635,24 @@ fn try_hsts_upgrade(url: &mut Url, hsts_db: &HstsMap, args: &Args) -> Result<boo
 }
 
 fn save_hsts_db(path: &Path, map: &HstsMap) {
-    // Attempt to create parent directories
+    // Attempt to create parent directories with restrictive 0700 permissions on Unix
     if let Some(parent) = path.parent()
-        && let Err(e) = fs::create_dir_all(parent)
+        && !parent.as_os_str().is_empty()
     {
-        eprintln!("Warning: Failed to create HSTS config directory '{}': {}", parent.display(), e);
+        let mut dir_builder = fs::DirBuilder::new();
+        dir_builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir_builder.mode(0o700);
+        }
+        if let Err(e) = dir_builder.create(parent) {
+            eprintln!(
+                "Warning: Failed to create HSTS config directory '{}': {}",
+                parent.display(),
+                e
+            );
+        }
     }
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -1720,19 +1840,7 @@ fn update_hsts(map: &mut HstsMap, url: &Url, headers: &HeaderMap, debug: bool) {
     let expiry = now.saturating_add(age);
 
     map.insert(host.clone(), HstsEntry { expiry, include_subdomains });
-
-    if map.len() > MAX_HSTS_ENTRIES {
-        let excess = map.len() - MAX_HSTS_ENTRIES;
-        let mut by_expiry: Vec<(String, u64)> = map
-            .iter()
-            .filter(|(k, _)| k.as_str() != host)
-            .map(|(k, v)| (k.clone(), v.expiry))
-            .collect();
-        by_expiry.sort_by_key(|(_, e)| *e);
-        for (k, _) in by_expiry.into_iter().take(excess) {
-            map.remove(&k);
-        }
-    }
+    enforce_hsts_cap(map, Some(&host));
 
     if debug {
         eprintln!(
@@ -1754,18 +1862,24 @@ fn load_ca_root_store(path: &str, quiet: bool, debug: bool) -> Result<rustls::Ro
     use rustls::pki_types::pem::{Error as PemError, PemObject};
 
     let certs = rustls::pki_types::CertificateDer::pem_file_iter(path)
-        .map_err(|e| PermanentError::CaFileError(format!("Failed to open '{path}': {e}")))?
+        .map_err(|e| {
+            PermanentError::ca_file(format!("Failed to open '{path}': {e}"), Some(Box::new(e)))
+        })?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| match e {
-            PemError::Io(io_err) => {
-                PermanentError::CaFileError(format!("Failed to read '{path}': {io_err}"))
-            },
-            other => PermanentError::CaFileError(format!("Invalid PEM in '{path}': {other}")),
+            PemError::Io(io_err) => PermanentError::ca_file(
+                format!("Failed to read '{path}': {io_err}"),
+                Some(Box::new(io_err)),
+            ),
+            other => PermanentError::ca_file(
+                format!("Invalid PEM in '{path}': {other}"),
+                Some(Box::new(other)),
+            ),
         })?;
 
     if certs.is_empty() {
         return Err(
-            PermanentError::CaFileError(format!("No CA certificates found in '{path}'")).into()
+            PermanentError::ca_file(format!("No CA certificates found in '{path}'"), None).into()
         );
     }
 
@@ -1773,9 +1887,10 @@ fn load_ca_root_store(path: &str, quiet: bool, debug: bool) -> Result<rustls::Ro
     let (added, ignored) = root_store.add_parsable_certificates(certs);
 
     if added == 0 {
-        return Err(PermanentError::CaFileError(format!(
-            "No valid CA certificates found in '{path}' ({ignored} failed to parse)"
-        ))
+        return Err(PermanentError::ca_file(
+            format!("No valid CA certificates found in '{path}' ({ignored} failed to parse)"),
+            None,
+        )
         .into());
     }
 
@@ -1792,46 +1907,43 @@ fn load_ca_root_store(path: &str, quiet: bool, debug: bool) -> Result<rustls::Ro
     Ok(root_store)
 }
 
-fn validate_http_version_args(args: &Args) -> Result<()> {
-    let selected = u8::from(args.http1_1) + u8::from(args.http2) + u8::from(args.http3);
-    if selected > 1 {
-        bail!("--http1.1, --http2, and --http3 cannot be used together");
-    }
-    if args.http3 && args.tls12 {
-        bail!("--http3 requires TLS 1.3 and cannot be used with --tls12");
-    }
-    Ok(())
-}
-
 fn apply_http_version(request: reqwest::RequestBuilder, args: &Args) -> reqwest::RequestBuilder {
-    if args.http3 {
-        request.version(reqwest::Version::HTTP_3)
-    } else if args.http1_1 {
-        request.version(reqwest::Version::HTTP_11)
-    } else if args.http2 {
-        request.version(reqwest::Version::HTTP_2)
-    } else {
-        request
+    match args.http_version_policy().unwrap_or(HttpVersionPolicy::Auto) {
+        HttpVersionPolicy::Http3 => request.version(reqwest::Version::HTTP_3),
+        HttpVersionPolicy::Http1_1 => request.version(reqwest::Version::HTTP_11),
+        HttpVersionPolicy::Http2 => request.version(reqwest::Version::HTTP_2),
+        HttpVersionPolicy::Auto => request,
     }
 }
 
 /// Build the TLS `ClientConfig` once per invocation.
-/// Returns None in --insecure mode (no rustls config needed).
+/// Returns `None` in `--insecure` mode (TLS verification disabled).
 fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
-    if args.tls12 && args.tls13 {
-        bail!("--tls12 and --tls13 cannot be used together");
-    }
-    validate_http_version_args(args)?;
+    let tls_policy = args.tls_version_policy()?;
+    let http_policy = args.http_version_policy()?;
 
-    if args.debug && (args.tls12 || args.tls13) {
-        let ver = if args.tls12 { "TLS 1.2" } else { "TLS 1.3" };
-        eprintln!("[DEBUG] Restricting TLS protocol version to {ver}");
+    if args.debug {
+        match tls_policy {
+            TlsVersionPolicy::Tls12Only => {
+                eprintln!("[DEBUG] Restricting TLS protocol version to TLS 1.2");
+            },
+            TlsVersionPolicy::Tls13Only => {
+                eprintln!("[DEBUG] Restricting TLS protocol version to TLS 1.3");
+            },
+            TlsVersionPolicy::Default => {},
+        }
     }
 
     if args.insecure {
-        if args.debug && args.cafile.is_some() {
+        if args.cafile.is_some() {
+            return Err(PermanentError::InvalidArguments(
+                "--insecure cannot be used together with --cafile (certificate verification cannot be both disabled and pinned)".to_string(),
+            )
+            .into());
+        }
+        if !args.quiet {
             eprintln!(
-                "[DEBUG] --insecure specified: certificate verification disabled (ignoring --cafile)"
+                "Warning: --insecure specified; TLS certificate and hostname verification are DISABLED!"
             );
         }
         return Ok(None);
@@ -1840,13 +1952,15 @@ fn build_tls_config(args: &Args) -> Result<Option<ClientConfig>> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let make_builder = || -> Result<_> {
         let builder = ClientConfig::builder_with_provider(Arc::clone(&provider));
-        let builder = if args.tls12 {
-            builder.with_protocol_versions(&[&rustls::version::TLS12])
-        } else if args.tls13 || args.http3 {
-            // HTTP/3 over QUIC mandates TLS 1.3.
-            builder.with_protocol_versions(&[&rustls::version::TLS13])
-        } else {
-            builder.with_safe_default_protocol_versions()
+        let builder = match (tls_policy, http_policy) {
+            (TlsVersionPolicy::Tls12Only, _) => {
+                builder.with_protocol_versions(&[&rustls::version::TLS12])
+            },
+            (TlsVersionPolicy::Tls13Only, _) | (_, HttpVersionPolicy::Http3) => {
+                // HTTP/3 over QUIC mandates TLS 1.3.
+                builder.with_protocol_versions(&[&rustls::version::TLS13])
+            },
+            (TlsVersionPolicy::Default, _) => builder.with_safe_default_protocol_versions(),
         }
         .context("Failed to configure TLS protocol versions")?;
         Ok(builder)
@@ -2058,7 +2172,7 @@ fn parse_unsatisfied_content_range(header_value: &str) -> Option<u64> {
 fn build_client(
     args: &Args,
     resolve_addrs: Option<(&str, &[SocketAddr])>,
-    tls_config: &Option<ClientConfig>,
+    tls_config: Option<&ClientConfig>,
 ) -> Result<Client> {
     build_client_with_proxy(args, resolve_addrs, None, tls_config)
 }
@@ -2067,9 +2181,10 @@ fn build_client_with_proxy(
     args: &Args,
     resolve_addrs: Option<(&str, &[SocketAddr])>,
     proxy_url: Option<&str>,
-    tls_config: &Option<ClientConfig>,
+    tls_config: Option<&ClientConfig>,
 ) -> Result<Client> {
-    validate_http_version_args(args)?;
+    let http_policy = args.http_version_policy()?;
+    let tls_policy = args.tls_version_policy()?;
 
     // Always disable reqwest's implicit system proxy matcher so rget's proxy decision
     // is the single source of truth: direct clients always use resolve_to_addrs, and
@@ -2090,12 +2205,17 @@ fn build_client_with_proxy(
         .no_brotli()
         .no_deflate();
 
-    if args.http1_1 {
-        builder = builder.http1_only();
-    } else if args.http2 {
-        builder = builder.http2_prior_knowledge();
-    } else if args.http3 {
-        builder = builder.http3_prior_knowledge();
+    match http_policy {
+        HttpVersionPolicy::Http1_1 => {
+            builder = builder.http1_only();
+        },
+        HttpVersionPolicy::Http2 => {
+            builder = builder.http2_prior_knowledge();
+        },
+        HttpVersionPolicy::Http3 => {
+            builder = builder.http3_prior_knowledge();
+        },
+        HttpVersionPolicy::Auto => {},
     }
 
     if args.doh {
@@ -2104,7 +2224,11 @@ fn build_client_with_proxy(
     }
     if let Some(proxy_str) = proxy_url {
         let proxy = reqwest::Proxy::all(proxy_str).map_err(|e| {
-            PermanentError::ClientBuilderError(format!("Invalid proxy URL '{proxy_str}': {e}"))
+            let safe_proxy = redact_url_str(proxy_str, args.debug_secrets);
+            PermanentError::client_builder(
+                format!("Invalid proxy URL '{safe_proxy}': {e}"),
+                Some(Box::new(e)),
+            )
         })?;
         builder = builder.proxy(proxy);
     }
@@ -2112,19 +2236,18 @@ fn build_client_with_proxy(
     if args.insecure {
         builder = builder.danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true);
 
-        match (args.tls12, args.tls13) {
-            (true, true) => bail!("--tls12 and --tls13 cannot be used together"),
-            (true, false) => {
+        match tls_policy {
+            TlsVersionPolicy::Tls12Only => {
                 builder = builder
                     .min_tls_version(reqwest::tls::Version::TLS_1_2)
                     .max_tls_version(reqwest::tls::Version::TLS_1_2);
             },
-            (false, true) => {
+            TlsVersionPolicy::Tls13Only => {
                 builder = builder
                     .min_tls_version(reqwest::tls::Version::TLS_1_3)
                     .max_tls_version(reqwest::tls::Version::TLS_1_3);
             },
-            (false, false) => {},
+            TlsVersionPolicy::Default => {},
         }
 
         if let (Some(cert_path), Some(key_path)) = (&args.cert, &args.key) {
@@ -2133,15 +2256,17 @@ fn build_client_with_proxy(
             }
 
             let cert_pem = fs::read(cert_path).map_err(|e| {
-                PermanentError::ClientCertError(format!(
-                    "Failed to read certificate file '{cert_path}': {e}"
-                ))
+                PermanentError::client_cert(
+                    format!("Failed to read certificate file '{cert_path}': {e}"),
+                    Some(Box::new(e)),
+                )
             })?;
 
             let key_pem = fs::read(key_path).map_err(|e| {
-                PermanentError::ClientCertError(format!(
-                    "Failed to read key file '{key_path}': {e}"
-                ))
+                PermanentError::client_cert(
+                    format!("Failed to read key file '{key_path}': {e}"),
+                    Some(Box::new(e)),
+                )
             })?;
 
             let mut combined_pem = cert_pem;
@@ -2154,7 +2279,7 @@ fn build_client_with_proxy(
             builder = builder.identity(identity);
         }
     } else {
-        let config = tls_config.as_ref().expect("secure mode requires cached TLS config");
+        let config = tls_config.expect("secure mode requires cached TLS config");
         builder = builder.use_preconfigured_tls(config.clone());
     }
 
@@ -2162,11 +2287,11 @@ fn build_client_with_proxy(
     if let Some(ref ref_url) = args.referer {
         if let Ok(val) = HeaderValue::from_str(ref_url) {
             headers.insert(reqwest::header::REFERER, val);
-        } else {
+        } else if !args.quiet {
             eprintln!("Warning: Invalid referer URL ignored");
         }
     }
-    let (custom_headers, _) = parse_custom_headers(args, true);
+    let (custom_headers, _) = parse_custom_headers(args, !args.quiet);
     for (name, value) in &custom_headers {
         headers.insert(name.clone(), value.clone());
     }
@@ -2180,11 +2305,7 @@ fn build_client_with_proxy(
     }
 
     builder.build().map_err(|e| {
-        PermanentError::ClientBuilderError(format!(
-            "TLS/Builder error: {:#}",
-            anyhow::Error::from(e)
-        ))
-        .into()
+        PermanentError::client_builder(format!("TLS/Builder error: {e}"), Some(Box::new(e))).into()
     })
 }
 
@@ -2196,25 +2317,37 @@ fn is_sensitive_header(name: &HeaderName) -> bool {
 
 /// Parse the user's --header values into (ordinary headers, credential-bearing
 /// headers). Malformed entries are skipped, with a warning when `warn` is set.
-/// Within each map a later occurrence of a header name replaces an earlier one.
+/// Unless `--debug-secrets` is enabled, invalid header values are redacted as
+/// `[Redacted]` so secrets in malformed `Authorization`/`Cookie` headers are
+/// never echoed to stderr.
 fn parse_custom_headers(args: &Args, warn: bool) -> (HeaderMap, HeaderMap) {
     let mut plain = HeaderMap::new();
     let mut sensitive = HeaderMap::new();
     for h in &args.header {
         if let Some((k, v)) = h.split_once(':') {
-            if let (Ok(k_name), Ok(v_val)) =
-                (HeaderName::from_bytes(k.trim().as_bytes()), HeaderValue::from_str(v.trim()))
-            {
-                if is_sensitive_header(&k_name) {
-                    sensitive.insert(k_name, v_val);
+            let parsed_name = HeaderName::from_bytes(k.trim().as_bytes());
+            let parsed_val = HeaderValue::from_str(v.trim());
+            if let (Ok(k_name), Ok(v_val)) = (&parsed_name, &parsed_val) {
+                if is_sensitive_header(k_name) {
+                    sensitive.insert(k_name.clone(), v_val.clone());
                 } else {
-                    plain.insert(k_name, v_val);
+                    plain.insert(k_name.clone(), v_val.clone());
                 }
             } else if warn {
-                eprintln!("Warning: Invalid header ignored: {h}");
+                if args.debug_secrets {
+                    eprintln!("Warning: Invalid header ignored: {h}");
+                } else if let Ok(k_name) = parsed_name {
+                    eprintln!("Warning: Invalid header ignored: {k_name}: [Redacted]");
+                } else {
+                    eprintln!("Warning: Invalid header ignored: [Redacted]");
+                }
             }
         } else if warn {
-            eprintln!("Warning: Invalid header format (missing colon): {h}");
+            if args.debug_secrets {
+                eprintln!("Warning: Invalid header format (missing colon): {h}");
+            } else {
+                eprintln!("Warning: Invalid header format (missing colon): [Redacted]");
+            }
         }
     }
     (plain, sensitive)
@@ -2223,7 +2356,7 @@ fn parse_custom_headers(args: &Args, warn: bool) -> (HeaderMap, HeaderMap) {
 /// Resolve the default netrc path (`~/.netrc` on Unix, `%USERPROFILE%\_netrc` on Windows).
 fn default_netrc_path() -> Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| {
-        PermanentError::NetrcError("Could not determine home directory for --netrc".to_string())
+        PermanentError::netrc("Could not determine home directory for --netrc", None)
     })?;
     #[cfg(windows)]
     let filename = "_netrc";
@@ -2242,28 +2375,39 @@ fn load_netrc_from_path(path: &Path, debug: bool) -> Result<netrc::Netrc> {
 
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let fd = open(path, flags, Mode::empty()).map_err(|e| {
-            PermanentError::NetrcError(format!("Failed to open '{}': {e}", path.display()))
+            let io_err = std::io::Error::from(e);
+            PermanentError::netrc(
+                format!("Failed to open '{}': {io_err}", path.display()),
+                Some(Box::new(io_err)),
+            )
         })?;
         let stat = fstat(&fd).map_err(|e| {
-            PermanentError::NetrcError(format!("Failed to stat '{}': {e}", path.display()))
+            let io_err = std::io::Error::from(e);
+            PermanentError::netrc(
+                format!("Failed to stat '{}': {io_err}", path.display()),
+                Some(Box::new(io_err)),
+            )
         })?;
 
         // Ensure it is a regular file (not a directory, FIFO, or device)
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-            return Err(PermanentError::NetrcError(format!(
-                "'{}': netrc must be a regular file",
-                path.display()
-            ))
+            return Err(PermanentError::netrc(
+                format!("'{}': netrc must be a regular file", path.display()),
+                None,
+            )
             .into());
         }
 
         // Ensure no group or world permissions are set (equivalent to checking 0077 mask)
         if (stat.st_mode & 0o077) != 0 {
             let mode = stat.st_mode & 0o777;
-            return Err(PermanentError::NetrcError(format!(
-                "'{}': netrc permissions are too open ({mode:04o}; expected 0600 or 0400)",
-                path.display()
-            ))
+            return Err(PermanentError::netrc(
+                format!(
+                    "'{}': netrc permissions are too open ({mode:04o}; expected 0600 or 0400)",
+                    path.display()
+                ),
+                None,
+            )
             .into());
         }
 
@@ -2273,25 +2417,30 @@ fn load_netrc_from_path(path: &Path, debug: bool) -> Result<netrc::Netrc> {
     #[cfg(not(unix))]
     let file = {
         let file = std::fs::File::open(path).map_err(|e| {
-            PermanentError::NetrcError(format!("Failed to open '{}': {e}", path.display()))
+            PermanentError::netrc(
+                format!("Failed to open '{}': {e}", path.display()),
+                Some(Box::new(e)),
+            )
         })?;
         let meta = file.metadata().map_err(|e| {
-            PermanentError::NetrcError(format!("Failed to stat '{}': {e}", path.display()))
+            PermanentError::netrc(
+                format!("Failed to stat '{}': {e}", path.display()),
+                Some(Box::new(e)),
+            )
         })?;
         if !meta.is_file() {
-            return Err(PermanentError::NetrcError(format!(
-                "'{}': netrc must be a regular file",
-                path.display()
-            ))
+            return Err(PermanentError::netrc(
+                format!("'{}': netrc must be a regular file", path.display()),
+                None,
+            )
             .into());
         }
         file
     };
 
-    let parsed = netrc::Parser::new()
-        .allow_passwd_alias(true)
-        .parse_reader(file)
-        .map_err(|e| PermanentError::NetrcError(format!("{}: {e}", path.display())))?;
+    let parsed = netrc::Parser::new().allow_passwd_alias(true).parse_reader(file).map_err(|e| {
+        PermanentError::netrc(format!("{}: {e}", path.display()), Some(Box::new(e)))
+    })?;
 
     if debug {
         eprintln!(
@@ -2327,11 +2476,12 @@ fn resolve_request_auth<'a>(
     let host = normalize_host(url.host_str()?);
     let userinfo = url.username();
     let decoded_user;
-    let creds = if !userinfo.is_empty() {
-        decoded_user = percent_decode_str(userinfo);
-        netrc.lookup_for_login(&host, &decoded_user)
-    } else {
+    let creds = if userinfo.is_empty() {
         netrc.lookup(&host)
+    } else {
+        decoded_user =
+            percent_encoding::percent_decode(userinfo.as_bytes()).decode_utf8().ok()?.into_owned();
+        netrc.lookup_for_login(&host, &decoded_user)
     }?;
     Some((creds.login, Some(creds.password)))
 }
@@ -2437,8 +2587,11 @@ impl CredentialScope {
 /// Make an untrusted string safe to print to a terminal: control characters
 /// (including ESC, which starts terminal escape sequences, and the C1 range) and
 /// Unicode bidi override/isolate characters are shown as \u{..} escapes instead
-/// of being interpreted.
-fn terminal_safe(s: &str) -> String {
+/// of being interpreted. Borrows without allocation when the input is already clean.
+fn terminal_safe(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Cow::Borrowed(s);
+    }
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if c.is_control() || is_bidi_control(c) {
@@ -2447,7 +2600,124 @@ fn terminal_safe(s: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Redact sensitive URL components (embedded userinfo passwords and query strings)
+/// as `[Redacted]` unless `show_secrets` (`--debug-secrets`) is enabled.
+fn redact_url(url: &Url, show_secrets: bool) -> Cow<'_, str> {
+    if show_secrets
+        || (url.password().is_none() && url.query().is_none() && url.fragment().is_none())
+    {
+        return Cow::Borrowed(url.as_str());
+    }
+
+    let mut out = String::with_capacity(url.as_str().len());
+    out.push_str(url.scheme());
+    out.push(':');
+    if url.has_authority() {
+        out.push_str("//");
+        let user = url.username();
+        if !user.is_empty() || url.password().is_some() {
+            out.push_str(user);
+            if url.password().is_some() {
+                out.push_str(":[Redacted]");
+            }
+            out.push('@');
+        }
+        if let Some(host) = url.host_str() {
+            out.push_str(host);
+        }
+        if let Some(port) = url.port() {
+            let _ = write!(out, ":{port}");
+        }
+    }
+    out.push_str(url.path());
+    if url.query().is_some() {
+        out.push_str("?[Redacted]");
+    }
+    if url.fragment().is_some() {
+        out.push_str("#[Redacted]");
+    }
+    Cow::Owned(out)
+}
+
+/// Redact a raw (possibly unparseable) URL string for stderr/error output unless
+/// `show_secrets` (`--debug-secrets`) is enabled.
+fn redact_url_str(raw: &str, show_secrets: bool) -> Cow<'_, str> {
+    if show_secrets {
+        return Cow::Borrowed(raw);
+    }
+    if let Ok(parsed) = Url::parse(raw) {
+        return match redact_url(&parsed, false) {
+            Cow::Borrowed(_) => Cow::Borrowed(raw),
+            Cow::Owned(redacted) => Cow::Owned(redacted),
+        };
+    }
+
+    // Fail closed for unparseable strings lacking `://` that may contain credentials/tokens.
+    let Some(scheme_end) = raw.find("://") else {
+        if raw.contains(['@', '?', '#']) {
+            return Cow::Borrowed("[Redacted]");
+        }
+        return Cow::Borrowed(raw);
+    };
+
+    // Best-effort string redaction for malformed URLs with `://`: redact userinfo, query, fragment.
+    let mut s = raw.to_string();
+    let auth_start = scheme_end + 3;
+    let auth_end = s[auth_start..].find(['/', '?', '#']).map_or(s.len(), |off| auth_start + off);
+    if let Some(at_rel) = s[auth_start..auth_end].rfind('@') {
+        let at_pos = auth_start + at_rel;
+        if let Some(colon_rel) = s[auth_start..at_pos].find(':') {
+            let colon_pos = auth_start + colon_rel;
+            s.replace_range(colon_pos + 1..at_pos, "[Redacted]");
+        }
+    }
+    if let Some(q_pos) = s.find('?') {
+        let frag_pos = s[q_pos..].find('#').map_or(s.len(), |off| q_pos + off);
+        s.replace_range(q_pos + 1..frag_pos, "[Redacted]");
+    }
+    if let Some(frag_pos) = s.find('#') {
+        s.replace_range(frag_pos + 1.., "[Redacted]");
+    }
+    Cow::Owned(s)
+}
+
+/// Header names whose values may carry secrets in incoming HTTP responses.
+fn is_sensitive_response_header(name: &HeaderName) -> bool {
+    let lower = name.as_str();
+    matches!(
+        lower,
+        "set-cookie"
+            | "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "www-authenticate"
+            | "proxy-authenticate"
+    ) || lower.ends_with("-token")
+        || lower.ends_with("-key")
+        || lower.ends_with("-secret")
+        || lower.ends_with("-cookie")
+        || lower.ends_with("-signature")
+}
+
+/// Format an HTTP response header value for `--debug` output, redacting secrets
+/// as `[Redacted]` unless `--debug-secrets` is enabled.
+fn format_header_for_debug(name: &HeaderName, value: &HeaderValue, show_secrets: bool) -> String {
+    if show_secrets {
+        return format!("{value:?}");
+    }
+    if is_sensitive_response_header(name) {
+        return "[Redacted]".to_string();
+    }
+    if *name == LOCATION {
+        return match value.to_str() {
+            Ok(loc) => format!("{:?}", terminal_safe(&redact_url_str(loc, false))),
+            Err(_) => "[Redacted]".to_string(),
+        };
+    }
+    format!("{value:?}")
 }
 
 /// Unicode bidirectional embedding/override/isolate characters. They can make
@@ -2495,9 +2765,11 @@ fn validate_redirect(
     redirect_count: usize,
 ) -> Result<()> {
     if args.no_redirect {
-        return Err(
-            PermanentError::RedirectDisallowed { status, location: next_url.to_string() }.into()
-        );
+        return Err(PermanentError::RedirectDisallowed {
+            status,
+            location: redact_url(next_url, args.debug_secrets).into_owned(),
+        }
+        .into());
     }
     if redirect_count >= args.max_redirects {
         return Err(PermanentError::TooManyRedirects(args.max_redirects).into());
@@ -2505,12 +2777,207 @@ fn validate_redirect(
     if args.same_host_redirect && !redirect_scope.is_some_and(|scope| scope.allows(next_url)) {
         return Err(PermanentError::CrossHostRedirect {
             status,
-            from: current_url.to_string(),
-            to: next_url.to_string(),
+            from: redact_url(current_url, args.debug_secrets).into_owned(),
+            to: redact_url(next_url, args.debug_secrets).into_owned(),
         }
         .into());
     }
     Ok(())
+}
+
+/// Bounded cache of `reqwest::Client` instances with FIFO eviction so redirect
+/// chains or large manifests across many distinct hosts cannot leak unbounded
+/// connection pools and file descriptors.
+struct ClientCache {
+    map: HashMap<String, Client>,
+    order: VecDeque<String>,
+    max_entries: usize,
+}
+
+impl Default for ClientCache {
+    fn default() -> Self {
+        Self::with_capacity(MAX_CLIENT_CACHE_ENTRIES)
+    }
+}
+
+impl ClientCache {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self { map: HashMap::new(), order: VecDeque::new(), max_entries: max_entries.max(1) }
+    }
+
+    fn get(&self, key: &str) -> Option<&Client> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: String, client: Client) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = client;
+            return;
+        }
+        while self.map.len() >= self.max_entries {
+            if let Some(evicted) = self.order.pop_front() {
+                self.map.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, client);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// Shared runtime state threaded through download requests and parallel tasks.
+/// Mutexes are locked only for brief in-memory map operations and never held across `.await`.
+struct DownloadContext {
+    client_cache: Arc<std::sync::Mutex<ClientCache>>,
+    hsts_db: Arc<std::sync::Mutex<HstsMap>>,
+    used_filenames: Arc<std::sync::Mutex<HashMap<PathBuf, u32>>>,
+    dir_cache: DirCache,
+    tls_config: Option<Arc<ClientConfig>>,
+    netrc: Option<Arc<netrc::Netrc>>,
+    rl_tracker: RateLimitTracker,
+}
+
+impl DownloadContext {
+    fn new(
+        hsts_db: Arc<std::sync::Mutex<HstsMap>>,
+        tls_config: Option<Arc<ClientConfig>>,
+        netrc: Option<Arc<netrc::Netrc>>,
+    ) -> Self {
+        Self {
+            client_cache: Arc::new(std::sync::Mutex::new(ClientCache::default())),
+            hsts_db,
+            used_filenames: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            dir_cache: DirCache::default(),
+            tls_config,
+            netrc,
+            rl_tracker: RateLimitTracker::new(),
+        }
+    }
+
+    /// Create an O(1) per-task view sharing all concurrent caches/trackers with an
+    /// independent `DirCache`.
+    fn fork_for_task(&self) -> Self {
+        Self {
+            client_cache: Arc::clone(&self.client_cache),
+            hsts_db: Arc::clone(&self.hsts_db),
+            used_filenames: Arc::clone(&self.used_filenames),
+            dir_cache: DirCache::default(),
+            tls_config: self.tls_config.as_ref().map(Arc::clone),
+            netrc: self.netrc.as_ref().map(Arc::clone),
+            rl_tracker: self.rl_tracker.clone(),
+        }
+    }
+
+    fn clear_clients(&self) {
+        self.client_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+
+    fn try_hsts_upgrade(&self, url: &mut Url, args: &Args) -> Result<bool> {
+        let hsts = self.hsts_db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        try_hsts_upgrade(url, &hsts, args)
+    }
+
+    fn enforce_hsts_tls_policy(&self, url: &Url, args: &Args) -> Result<()> {
+        if !args.insecure || args.disable_hsts || url.scheme() != "https" {
+            return Ok(());
+        }
+        let Some(host) = url.host_str() else {
+            return Ok(());
+        };
+        let hsts = self.hsts_db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if check_hsts(&hsts, host) {
+            return Err(PermanentError::InvalidArguments(format!(
+                "Refusing --insecure TLS verification bypass for known HSTS host '{}' (RFC 6797 §8.4). Pass --disable-hsts to override.",
+                terminal_safe(host)
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    fn update_hsts(&self, url: &Url, headers: &HeaderMap, args: &Args) {
+        if !args.disable_hsts && !args.no_hsts_update && !args.insecure && url.scheme() == "https" {
+            let mut hsts = self.hsts_db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            update_hsts(&mut hsts, url, headers, args.debug);
+        }
+    }
+}
+
+/// Per-attempt lightweight overrides so retries and JSON manifest entries do not
+/// deep-clone the full `Args` struct.
+#[derive(Debug, Clone, Copy, Default)]
+struct DownloadOverrides<'a> {
+    output_override: Option<&'a str>,
+    force_resume: bool,
+    expected_size_override: Option<u64>,
+    expected_sha256: Option<&'a str>,
+}
+
+/// State persisted across retry attempts of a single download job.
+#[derive(Debug, Default)]
+struct DownloadAttemptState {
+    expected_etag: Option<String>,
+    resolved_output: Option<PinnedOutput>,
+    dest_touched: bool,
+}
+
+/// Drain at most `max_bytes` from a small HTTP body (redirects, 405, 206 probe)
+/// within a short bounded wall-clock timeout so HTTP/1.1 keep-alive connections
+/// can be reused without risking OOM or slow-drip stalls.
+async fn drain_small_body(response: Response, max_bytes: u64, timeout_secs: u64) {
+    if response.content_length().is_some_and(|n| n > max_bytes) {
+        return;
+    }
+    let drain_timeout = Duration::from_secs(timeout_secs.clamp(1, 5));
+    let _ = tokio::time::timeout(drain_timeout, async {
+        let mut stream = response.bytes_stream();
+        let mut total: u64 = 0;
+        while let Some(Ok(chunk)) = stream.next().await {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > max_bytes {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+/// Send an HTTP request with an overall response-header phase timeout so slow-drip
+/// headers, repeated 1xx responses, or HTTP/2 PING frames cannot stall indefinitely.
+async fn send_with_timeout(
+    request: reqwest::RequestBuilder,
+    timeout_secs: u64,
+    via_proxy: bool,
+    context: &'static str,
+) -> Result<Response> {
+    let dur = Duration::from_secs(timeout_secs);
+    match tokio::time::timeout(dur, request.send()).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => Err(wrap_send_err(via_proxy, e, context)),
+        Err(_) => Err(ReadTimeout::Stalled { secs: timeout_secs }.into()),
+    }
+}
+
+/// Compute a future `Instant` deadline without panicking on OS timer overflow.
+fn checked_deadline(now: Instant, dur: Duration) -> Instant {
+    now.checked_add(dur)
+        .unwrap_or_else(|| now.checked_add(Duration::from_secs(MAX_TIMEOUT_SECS)).unwrap_or(now))
 }
 
 /// Obtain (or construct and cache) a `Client` for `current_url`.
@@ -2520,8 +2987,8 @@ fn validate_redirect(
 async fn get_or_build_client_for_url(
     current_url: &Url,
     args: &Args,
-    client_cache: &mut HashMap<String, Client>,
-    tls_config: &Option<ClientConfig>,
+    client_cache: &std::sync::Mutex<ClientCache>,
+    tls_config: Option<&ClientConfig>,
 ) -> Result<Client> {
     if let Some(proxy_url) = resolve_env_proxy_url(current_url, args) {
         if args.http3 {
@@ -2545,16 +3012,21 @@ async fn get_or_build_client_for_url(
         }
 
         let cache_key = format!("__proxy_{proxy_url}__");
-        if let Some(cached_client) = client_cache.get(&cache_key) {
-            if args.verbose {
-                eprintln!("   Reusing connection via proxy");
+        {
+            let cache = client_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached_client) = cache.get(&cache_key) {
+                if args.verbose {
+                    eprintln!("   Reusing connection via proxy");
+                }
+                return Ok(cached_client.clone());
             }
-            Ok(cached_client.clone())
-        } else {
-            let new_client = build_client_with_proxy(args, None, Some(&proxy_url), tls_config)?;
-            client_cache.insert(cache_key, new_client.clone());
-            Ok(new_client)
         }
+        let new_client = build_client_with_proxy(args, None, Some(&proxy_url), tls_config)?;
+        client_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cache_key, new_client.clone());
+        Ok(new_client)
     } else {
         let host_raw = current_url.host_str().ok_or_else(|| anyhow::anyhow!("No host in URL"))?;
         // Key by exact lowercased host (preserving any trailing dot) so `example.com` and
@@ -2564,43 +3036,45 @@ async fn get_or_build_client_for_url(
         let port = current_url.port_or_known_default().unwrap_or(443);
         let cache_key = format!("{}://{}:{}", current_url.scheme(), host_exact, port);
 
-        if let Some(cached_client) = client_cache.get(&cache_key) {
-            if args.verbose {
-                eprintln!("   Reusing connection for {host_raw}");
+        {
+            let cache = client_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached_client) = cache.get(&cache_key) {
+                if args.verbose {
+                    eprintln!("   Reusing connection for {host_raw}");
+                }
+                return Ok(cached_client.clone());
             }
-            Ok(cached_client.clone())
-        } else {
-            let safe_ips = resolve_safe_ips(current_url, args).await?;
-            if !args.quiet {
-                eprintln!("Connecting to {} ({})", host_raw, safe_ips[0].ip());
-            }
-            let new_client =
-                build_client_with_proxy(args, Some((host_raw, &safe_ips)), None, tls_config)?;
-            client_cache.insert(cache_key, new_client.clone());
-            Ok(new_client)
         }
+        let safe_ips = resolve_safe_ips(current_url, args).await?;
+        if !args.quiet {
+            eprintln!("Connecting to {} ({})", host_raw, safe_ips[0].ip());
+        }
+        let new_client =
+            build_client_with_proxy(args, Some((host_raw, &safe_ips)), None, tls_config)?;
+        client_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cache_key, new_client.clone());
+        Ok(new_client)
     }
 }
 
 async fn resolve_final_url_and_client(
     initial_url: Url,
     args: &Args,
-    client_cache: &mut HashMap<String, Client>,
-    hsts_db: &mut HstsMap,
-    tls_config: &Option<ClientConfig>,
+    ctx: &mut DownloadContext,
     cred_scope: Option<&CredentialScope>,
-    netrc: Option<&netrc::Netrc>,
     known_etag: Option<&str>,
-    rl_tracker: &mut RateLimitTracker,
 ) -> Result<ResolvedTarget> {
     let mut redirect_scope = CredentialScope::from_url(&initial_url);
     let mut current_url = initial_url;
     let mut redirect_count = 0;
 
     loop {
-        try_hsts_upgrade(&mut current_url, hsts_db, args)?;
+        ctx.try_hsts_upgrade(&mut current_url, args)?;
 
-        validate_url(&current_url, args.insecure)?;
+        validate_url(&current_url, args.allow_http, args.debug_secrets)?;
+        ctx.enforce_hsts_tls_policy(&current_url, args)?;
         if args.http3 && current_url.scheme() != "https" {
             return Err(PermanentError::InvalidArguments(
                 "--http3 requires an https:// URL".to_string(),
@@ -2611,14 +3085,22 @@ async fn resolve_final_url_and_client(
             scope.ratchet_https(&current_url);
         }
 
-        rl_tracker.wait_before_request(&current_url, &Method::HEAD, args).await;
+        ctx.rl_tracker.wait_before_request(&current_url, &Method::HEAD, args).await;
 
         if args.verbose {
-            eprintln!("-> Requesting: {current_url}");
+            eprintln!(
+                "-> Requesting: {}",
+                terminal_safe(&redact_url(&current_url, args.debug_secrets))
+            );
         }
 
-        let client =
-            get_or_build_client_for_url(&current_url, args, client_cache, tls_config).await?;
+        let client = get_or_build_client_for_url(
+            &current_url,
+            args,
+            &ctx.client_cache,
+            ctx.tls_config.as_deref(),
+        )
+        .await?;
         let via_proxy = is_env_proxy_configured(&current_url, args);
 
         let same_host = cred_scope.is_some_and(|scope| scope.allows(&current_url));
@@ -2627,14 +3109,14 @@ async fn resolve_final_url_and_client(
         if let Some(etag) = known_etag {
             head_req = head_req.header(IF_NONE_MATCH, etag);
         }
-        let request = apply_request_auth(head_req, args, &current_url, netrc, same_host, true);
+        let request =
+            apply_request_auth(head_req, args, &current_url, ctx.netrc.as_deref(), same_host, true);
 
         let mut used_range_probe = false;
-        let mut response = request
-            .send()
-            .await
-            .map_err(|e| wrap_send_err(via_proxy, e, "Failed to send HEAD request"))?;
-        rl_tracker.record_response(
+        let mut response =
+            send_with_timeout(request, args.timeout, via_proxy, "Failed to send HEAD request")
+                .await?;
+        ctx.rl_tracker.record_response(
             &current_url,
             &Method::HEAD,
             response.status(),
@@ -2644,15 +3126,13 @@ async fn resolve_final_url_and_client(
 
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
             // Drain any small 405 body so the connection stays reusable for the GET probe
-            if response.content_length().is_some_and(|n| n <= 16 * 1024) {
-                let _ = response.bytes().await;
-            }
+            drain_small_body(response, 16 * 1024, args.timeout).await;
             if args.debug {
                 eprintln!(
                     "[DEBUG] HEAD status: 405 Method Not Allowed. Probing with GET (Range: bytes=0-0)..."
                 );
             }
-            rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
+            ctx.rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
             let mut get_probe = client.get(current_url.clone()).header(RANGE, "bytes=0-0");
             // Use If-Range (strong tags only) on the Range probe so an unchanged resource
             // returns 206 instead of 304 (RFC 9110 §13.2.2).
@@ -2665,15 +3145,18 @@ async fn resolve_final_url_and_client(
                 apply_http_version(get_probe, args),
                 args,
                 &current_url,
-                netrc,
+                ctx.netrc.as_deref(),
                 same_host,
                 false,
             );
-            response = get_request
-                .send()
-                .await
-                .map_err(|e| wrap_send_err(via_proxy, e, "Failed to send GET request"))?;
-            rl_tracker.record_response(
+            response = send_with_timeout(
+                get_request,
+                args.timeout,
+                via_proxy,
+                "Failed to send GET request",
+            )
+            .await?;
+            ctx.rl_tracker.record_response(
                 &current_url,
                 &Method::GET,
                 response.status(),
@@ -2683,19 +3166,14 @@ async fn resolve_final_url_and_client(
             used_range_probe = true;
         }
 
-        if !args.disable_hsts
-            && !args.no_hsts_update
-            && !args.insecure
-            && current_url.scheme() == "https"
-        {
-            update_hsts(hsts_db, &current_url, response.headers(), args.debug);
-        }
+        ctx.update_hsts(&current_url, response.headers(), args);
 
         if args.debug {
             eprintln!("[DEBUG] HTTP version: {:#?} {}", response.version(), response.status());
             eprintln!("[DEBUG] All headers:");
             for (name, value) in response.headers() {
-                eprintln!("[DEBUG]   {name}: {value:?}");
+                let formatted = format_header_for_debug(name, value, args.debug_secrets);
+                eprintln!("[DEBUG]   {name}: {formatted}");
             }
             if response.headers().contains_key("transfer-encoding") {
                 eprintln!(
@@ -2737,8 +3215,8 @@ async fn resolve_final_url_and_client(
 
         if status.is_redirection() {
             // Drain tiny redirect body if present so keep-alive can reuse the connection
-            if used_range_probe && response.content_length().is_some_and(|n| n <= 16 * 1024) {
-                let _ = response.bytes().await;
+            if used_range_probe {
+                drain_small_body(response, 16 * 1024, args.timeout).await;
             }
             let Some(location) = headers.get(LOCATION) else {
                 return Err(PermanentError::RedirectWithoutLocation(status.as_u16()).into());
@@ -2755,7 +3233,10 @@ async fn resolve_final_url_and_client(
                 redirect_count,
             )?;
             if args.verbose {
-                eprintln!("   Redirecting to: {next_url}");
+                eprintln!(
+                    "   Redirecting to: {}",
+                    terminal_safe(&redact_url(&next_url, args.debug_secrets))
+                );
             }
             current_url = next_url;
             redirect_count += 1;
@@ -2779,7 +3260,7 @@ async fn resolve_final_url_and_client(
                 &current_url,
                 req_method,
                 args,
-                rl_tracker,
+                &mut ctx.rl_tracker,
             )
             .await);
         }
@@ -2788,9 +3269,7 @@ async fn resolve_final_url_and_client(
 
         let (content_length, content_disposition, last_modified, etag) = if is_zero_byte_range_probe
         {
-            if response.content_length().is_some_and(|n| n <= 16 * 1024) {
-                let _ = response.bytes().await;
-            }
+            drain_small_body(response, 16 * 1024, args.timeout).await;
             let cd = headers.get(CONTENT_DISPOSITION).map(|v| header_bytes_to_string(v.as_bytes()));
             let lm = headers
                 .get(LAST_MODIFIED)
@@ -2803,9 +3282,10 @@ async fn resolve_final_url_and_client(
             (Some(0), cd, lm, et)
         } else if status.is_success() {
             let cl = if status == StatusCode::PARTIAL_CONTENT {
-                // Drain the 1-byte probe body so HTTP/1.1 connection returns to pool!
+                // Bounded drain of the 1-byte probe body so HTTP/1.1 keep-alive stays reusable
+                // without risking OOM or slow-drip stalls on a misbehaving server.
                 if used_range_probe {
-                    let _ = response.bytes().await;
+                    drain_small_body(response, 16 * 1024, args.timeout).await;
                 }
                 headers
                     .get(CONTENT_RANGE)
@@ -2836,8 +3316,8 @@ async fn resolve_final_url_and_client(
                 .map(std::string::ToString::to_string);
             (cl, cd, lm, et)
         } else {
-            if used_range_probe && response.content_length().is_some_and(|n| n <= 16 * 1024) {
-                let _ = response.bytes().await;
+            if used_range_probe {
+                drain_small_body(response, 16 * 1024, args.timeout).await;
             }
             (None, None, None, None)
         };
@@ -2869,35 +3349,55 @@ fn domain_key(url: &Url) -> String {
     url.host_str().map(normalize_host).unwrap_or_default()
 }
 
+#[cfg(test)]
+#[must_use = "dropping ConcurrencyPermit immediately releases the concurrency semaphore slots"]
 struct ConcurrencyPermit {
     _global: tokio::sync::OwnedSemaphorePermit,
-    _domain: tokio::sync::OwnedSemaphorePermit,
+    domain_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    domain: String,
+    per_domain: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
 }
 
+#[cfg(test)]
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        drop(self.domain_permit.take());
+        let mut map = self.per_domain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sem) = map.get(&self.domain)
+            && Arc::strong_count(sem) == 1
+        {
+            map.remove(&self.domain);
+        }
+    }
+}
+
+#[cfg(test)]
 struct ConcurrencyLimiter {
     global: Arc<tokio::sync::Semaphore>,
     per_domain_limit: usize,
-    per_domain: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    per_domain: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
 }
 
+#[cfg(test)]
 impl ConcurrencyLimiter {
     fn new(max_concurrent: usize, max_concurrent_per_domain: usize) -> Self {
         Self {
             global: Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1))),
             per_domain_limit: max_concurrent_per_domain.max(1),
-            per_domain: std::sync::Mutex::new(HashMap::new()),
+            per_domain: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
     async fn acquire(&self, url: &Url) -> ConcurrencyPermit {
         let domain = domain_key(url);
-        let domain_sem =
-            {
-                let mut map = self.per_domain.lock().unwrap_or_else(|e| e.into_inner());
-                Arc::clone(map.entry(domain).or_insert_with(|| {
+        let domain_sem = {
+            let mut map = self.per_domain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                map.entry(domain.clone()).or_insert_with(|| {
                     Arc::new(tokio::sync::Semaphore::new(self.per_domain_limit))
-                }))
-            };
+                }),
+            )
+        };
         // Acquire per-domain FIRST so a saturated domain never holds a global slot
         // and starves downloads targeting other domains.
         let domain_permit =
@@ -2906,126 +3406,91 @@ impl ConcurrencyLimiter {
             .acquire_owned()
             .await
             .expect("global semaphore is never closed");
-        ConcurrencyPermit { _global: global_permit, _domain: domain_permit }
+        ConcurrencyPermit {
+            _global: global_permit,
+            domain_permit: Some(domain_permit),
+            domain,
+            per_domain: Arc::clone(&self.per_domain),
+        }
     }
 }
 
 struct DownloadJob {
     url: Url,
-    args: Args,
+    args: Arc<Args>,
+    output_override: Option<String>,
     expected_size_override: Option<u64>,
     expected_sha256: Option<String>,
     cred_scope: Option<CredentialScope>,
 }
 
-async fn download_one_with_retries(
-    url: &Url,
-    base_args: &Args,
-    expected_size_override: Option<u64>,
-    expected_sha256: Option<&str>,
-    client_cache: &mut HashMap<String, Client>,
-    hsts_db: &mut HstsMap,
-    used_filenames: &mut HashMap<PathBuf, u32>,
-    shared_used_filenames: Option<&std::sync::Mutex<HashMap<PathBuf, u32>>>,
-    dir_cache: &mut DirCache,
-    tls_config: &Option<ClientConfig>,
-    cred_scope: Option<&CredentialScope>,
-    netrc: Option<&netrc::Netrc>,
-    rl_tracker: &mut RateLimitTracker,
-) -> Result<()> {
+async fn download_one_with_retries(job: &DownloadJob, ctx: &mut DownloadContext) -> Result<()> {
+    let base_args = &job.args;
     let max_retries = if base_args.retries == 0 { u64::MAX } else { base_args.retries };
     let mut attempt: u64 = 0;
-    let mut resolved_output: Option<PinnedOutput> = None;
-    let mut dest_touched = false;
-    let mut expected_etag: Option<String> = None;
+    let mut state = DownloadAttemptState::default();
 
     loop {
-        let mut current_args = base_args.clone();
-        if attempt > 0 && dest_touched {
-            current_args.resume = true;
-        }
-        let known_etag = if attempt > 0 && dest_touched { expected_etag.clone() } else { None };
-        let mut attempt_used_filenames = used_filenames.clone();
+        let overrides = DownloadOverrides {
+            output_override: job.output_override.as_deref(),
+            force_resume: attempt > 0 && state.dest_touched,
+            expected_size_override: job.expected_size_override,
+            expected_sha256: job.expected_sha256.as_deref(),
+        };
+        let known_etag =
+            if attempt > 0 && state.dest_touched { state.expected_etag.clone() } else { None };
 
         let result = async {
             let resolved = resolve_final_url_and_client(
-                url.clone(),
-                &current_args,
-                client_cache,
-                hsts_db,
-                tls_config,
-                cred_scope,
-                netrc,
+                job.url.clone(),
+                base_args,
+                ctx,
+                job.cred_scope.as_ref(),
                 known_etag.as_deref(),
-                rl_tracker,
             )
             .await?;
 
-            if current_args.verbose && resolved.final_url != *url {
-                eprintln!("Final URL: {}", resolved.final_url);
+            if base_args.verbose && resolved.final_url != job.url {
+                eprintln!(
+                    "Final URL: {}",
+                    terminal_safe(&redact_url(&resolved.final_url, base_args.debug_secrets))
+                );
             }
 
-            let effective_content_length = resolved.content_length.or(expected_size_override);
+            let effective_content_length =
+                resolved.content_length.or(overrides.expected_size_override);
 
-            if let (Some(max), Some(size)) = (current_args.max_size, effective_content_length)
+            if let (Some(max), Some(size)) = (base_args.max_size, effective_content_length)
                 && size > max
             {
                 return Err(PermanentError::FileSizeExceedsLimit {
                     size,
                     max,
-                    url: resolved.final_url.to_string(),
+                    url: redact_url(&resolved.final_url, base_args.debug_secrets).into_owned(),
                 }
                 .into());
             }
-            download_file(
-                &resolved.client,
-                &resolved.final_url,
-                resolved.prefetched_get,
-                &current_args,
-                effective_content_length,
-                resolved.content_disposition.as_deref(),
-                resolved.last_modified.as_deref(),
-                resolved.etag.as_deref(),
-                resolved.head_failed,
-                resolved.redirect_scope,
-                resolved.redirect_count,
-                &mut expected_etag,
-                client_cache,
-                hsts_db,
-                tls_config,
-                cred_scope,
-                &mut attempt_used_filenames,
-                shared_used_filenames,
-                expected_sha256,
-                dir_cache,
-                &mut resolved_output,
-                &mut dest_touched,
-                resolved.same_host,
-                netrc,
-                rl_tracker,
-            )
-            .await
+
+            download_file(resolved, base_args, overrides, &mut state, ctx, job.cred_scope.as_ref())
+                .await
         }
         .await;
 
         match result {
-            Ok(()) => {
-                *used_filenames = attempt_used_filenames;
-                return Ok(());
-            },
+            Ok(()) => return Ok(()),
             Err(e) => {
                 if is_permanent_error(&e) || attempt >= max_retries {
                     return Err(e);
                 }
-                client_cache.clear();
+                ctx.clear_clients();
                 eprintln!(
                     "Error: {}. Retrying (attempt {}/{})...",
                     e,
                     attempt + 1,
-                    if current_args.retries == 0 {
+                    if base_args.retries == 0 {
                         "\u{221e}".to_string()
                     } else {
-                        current_args.retries.to_string()
+                        base_args.retries.to_string()
                     }
                 );
                 attempt += 1;
@@ -3039,96 +3504,73 @@ async fn download_one_with_retries(
 }
 
 /// Execute multiple downloads concurrently respecting `--max-concurrent` and
-/// `--max-concurrent-per-domain` (ignoring scheme and port). Returns the number
-/// of failed jobs.
+/// `--max-concurrent-per-domain` (ignoring scheme and port) while bounding live
+/// spawned tasks to at most `max_concurrent` (zero upfront task storm, zero
+/// per-domain head-of-line blocking, zero full-map cloning).
 async fn run_batch_parallel(
     jobs: Vec<DownloadJob>,
     max_concurrent: usize,
     max_concurrent_per_domain: usize,
-    client_cache: &mut HashMap<String, Client>,
-    hsts_db: &mut HstsMap,
-    used_filenames: &mut HashMap<PathBuf, u32>,
-    tls_config: &Arc<Option<ClientConfig>>,
-    netrc: Option<&Arc<netrc::Netrc>>,
-    rl_tracker: &mut RateLimitTracker,
+    ctx: &mut DownloadContext,
 ) -> (usize, Option<u8>) {
-    let limiter = Arc::new(ConcurrencyLimiter::new(max_concurrent, max_concurrent_per_domain));
-    let shared_clients = Arc::new(std::sync::Mutex::new(client_cache.clone()));
-    let shared_hsts = Arc::new(std::sync::Mutex::new(hsts_db.clone()));
-    let shared_used = Arc::new(std::sync::Mutex::new(used_filenames.clone()));
+    let global_cap = max_concurrent.max(1);
+    let domain_cap = max_concurrent_per_domain.max(1);
+    let mut pending: VecDeque<DownloadJob> = VecDeque::from(jobs);
+    let mut active_per_domain: HashMap<String, usize> = HashMap::new();
     let mut join_set = tokio::task::JoinSet::new();
-
-    for job in jobs {
-        let limiter = Arc::clone(&limiter);
-        let shared_clients = Arc::clone(&shared_clients);
-        let shared_hsts = Arc::clone(&shared_hsts);
-        let shared_used = Arc::clone(&shared_used);
-        let tls_config = Arc::clone(tls_config);
-        let netrc = netrc.map(Arc::clone);
-        let mut local_rl_tracker = rl_tracker.clone();
-
-        join_set.spawn(async move {
-            let _permit = limiter.acquire(&job.url).await;
-            if !job.args.quiet {
-                eprintln!("Starting download: {}", job.url);
-            }
-
-            let mut local_clients =
-                shared_clients.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut local_hsts = shared_hsts.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut local_used = HashMap::new();
-            let mut local_dir_cache = DirCache::default();
-
-            let result = download_one_with_retries(
-                &job.url,
-                &job.args,
-                job.expected_size_override,
-                job.expected_sha256.as_deref(),
-                &mut local_clients,
-                &mut local_hsts,
-                &mut local_used,
-                Some(&shared_used),
-                &mut local_dir_cache,
-                &tls_config,
-                job.cred_scope.as_ref(),
-                netrc.as_deref(),
-                &mut local_rl_tracker,
-            )
-            .await;
-
-            {
-                let mut clients = shared_clients.lock().unwrap_or_else(|e| e.into_inner());
-                for (k, v) in local_clients {
-                    clients.entry(k).or_insert(v);
-                }
-            }
-            {
-                let mut hsts = shared_hsts.lock().unwrap_or_else(|e| e.into_inner());
-                for (k, v) in local_hsts {
-                    hsts.entry(k)
-                        .and_modify(|existing| {
-                            if v.expiry >= existing.expiry {
-                                *existing = v.clone();
-                            }
-                        })
-                        .or_insert(v);
-                }
-            }
-
-            (job.url, result)
-        });
-    }
 
     let mut failed_count: usize = 0;
     let mut first_exit_code: Option<u8> = None;
-    while let Some(joined) = join_set.join_next().await {
+
+    while !pending.is_empty() || !join_set.is_empty() {
+        while join_set.len() < global_cap {
+            let next_idx = pending.iter().position(|job| {
+                let dom = domain_key(&job.url);
+                active_per_domain.get(&dom).copied().unwrap_or(0) < domain_cap
+            });
+            let Some(idx) = next_idx else {
+                break;
+            };
+            let Some(job) = pending.remove(idx) else {
+                break;
+            };
+            let domain = domain_key(&job.url);
+            *active_per_domain.entry(domain.clone()).or_insert(0) += 1;
+            let mut task_ctx = ctx.fork_for_task();
+            let debug_secrets = job.args.debug_secrets;
+
+            join_set.spawn(async move {
+                if !job.args.quiet {
+                    eprintln!(
+                        "Starting download: {}",
+                        terminal_safe(&redact_url(&job.url, debug_secrets))
+                    );
+                }
+                let result = download_one_with_retries(&job, &mut task_ctx).await;
+                (domain, job.url, debug_secrets, result)
+            });
+        }
+
+        let Some(joined) = join_set.join_next().await else {
+            break;
+        };
         match joined {
-            Ok((url, Err(e))) => {
-                let _ = first_exit_code.get_or_insert_with(|| classify_exit_code(&e));
-                eprintln!("Failed to download {url}: {e:#}");
-                failed_count += 1;
+            Ok((domain, url, debug_secrets, result)) => {
+                if let Some(count) = active_per_domain.get_mut(&domain) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        active_per_domain.remove(&domain);
+                    }
+                }
+                if let Err(e) = result {
+                    let _ = first_exit_code.get_or_insert_with(|| classify_exit_code(&e));
+                    eprintln!(
+                        "Failed to download {}: {e:#}",
+                        terminal_safe(&redact_url(&url, debug_secrets))
+                    );
+                    failed_count += 1;
+                }
             },
-            Ok((_url, Ok(()))) => {},
             Err(join_err) => {
                 let _ = first_exit_code.get_or_insert(1);
                 eprintln!("Download task failed: {join_err}");
@@ -3137,14 +3579,23 @@ async fn run_batch_parallel(
         }
     }
 
-    *client_cache = shared_clients.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    *hsts_db = shared_hsts.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    *used_filenames = shared_used.lock().unwrap_or_else(|e| e.into_inner()).clone();
     (failed_count, first_exit_code)
 }
 
+#[cfg(test)]
 async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
-    let mut all_urls = args.urls.clone();
+    let shared_hsts = Arc::new(std::sync::Mutex::new(std::mem::take(hsts_db)));
+    let res = run_with_args_shared(args, Arc::clone(&shared_hsts)).await;
+    *hsts_db =
+        std::mem::take(&mut *shared_hsts.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    res
+}
+
+async fn run_with_args_shared(
+    mut args: Args,
+    hsts_db: Arc<std::sync::Mutex<HstsMap>>,
+) -> Result<()> {
+    let mut all_urls = std::mem::take(&mut args.urls);
 
     let mut log_builder =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("off"));
@@ -3154,35 +3605,44 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
     let _ = log_builder.try_init();
 
     if let Some(ref input_path) = args.input_file {
-        let reader: Box<dyn BufRead> = if input_path == "-" {
-            Box::new(BufReader::new(std::io::stdin()))
+        if input_path == "-" {
+            let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+            while let Some(line) = lines.next_line().await.map_err(|e| {
+                with_exit_code(
+                    EXIT_FILE_READ,
+                    anyhow::Error::from(e).context("Failed to read input from stdin"),
+                )
+            })? {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    all_urls.push(trimmed.to_string());
+                }
+            }
         } else {
-            let f = File::open(input_path).map_err(|e| {
+            let file = tokio::fs::File::open(input_path).await.map_err(|e| {
                 with_exit_code(
                     EXIT_FILE_READ,
                     anyhow::Error::from(e).context("Failed to open input file"),
                 )
             })?;
-            Box::new(BufReader::new(f))
-        };
-
-        for line in reader.lines() {
-            let line = line.map_err(|e| {
+            let mut lines = tokio::io::BufReader::new(file).lines();
+            while let Some(line) = lines.next_line().await.map_err(|e| {
                 with_exit_code(
                     EXIT_FILE_READ,
                     anyhow::Error::from(e).context("Failed to read input file"),
                 )
-            })?;
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                all_urls.push(trimmed.to_string());
+            })? {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    all_urls.push(trimmed.to_string());
+                }
             }
         }
     }
 
     let urls: Vec<String> = if args.output.is_none() {
         let mut seen = HashSet::new();
-        all_urls.iter().filter(|url| seen.insert(*url)).cloned().collect()
+        all_urls.into_iter().filter(|url| seen.insert(url.clone())).collect()
     } else {
         all_urls
     };
@@ -3202,16 +3662,13 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
         return Err(PermanentError::KeepExtensionWithoutMultipleCopies.into());
     }
 
-    if let Some(ref mode_str) = args.filemode {
-        match u32::from_str_radix(mode_str, 8) {
-            Ok(m) if m <= 0o7777 => {},
-            _ => {
-                return Err(PermanentError::InvalidArguments(format!(
-                    "Invalid file mode: '{mode_str}' (expect octal digits 0-7, value <= 7777)"
-                ))
-                .into());
-            },
-        }
+    if let Some(m) = args.filemode
+        && m > 0o7777
+    {
+        return Err(PermanentError::InvalidArguments(format!(
+            "Invalid file mode: '{m:o}' (expect octal digits 0-7, value <= 7777)"
+        ))
+        .into());
     }
 
     if args.json_parse && args.json_url_field.is_none() {
@@ -3270,25 +3727,22 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
         .into());
     }
 
-    let mut client_cache: HashMap<String, Client> = HashMap::new();
-    let mut rl_tracker = RateLimitTracker::new();
-    let mut overall_success = true;
-    let mut first_exit_code: Option<u8> = None;
-    let max_retries = if args.retries == 0 { u64::MAX } else { args.retries };
-
-    let mut used_filenames: HashMap<PathBuf, u32> = HashMap::new();
-    let mut dir_cache = DirCache::default();
+    let tls_config = build_tls_config(&args)?.map(Arc::new);
+    let netrc = load_netrc(&args)?.map(Arc::new);
+    let mut ctx = DownloadContext::new(hsts_db, tls_config, netrc);
 
     if let Some(ref dir_str) = args.output_dir {
         let dir_path = Path::new(dir_str);
         let dir_handle = Dir::open_ambient_dir(dir_path, ambient_authority()).map_err(|e| {
             anyhow::anyhow!("Failed to open output directory '{}': {}", dir_path.display(), e)
         })?;
-        dir_cache.insert(normalize_path_lexically(dir_path), dir_handle);
+        ctx.dir_cache.insert(normalize_path_lexically(dir_path), dir_handle);
     }
 
-    let tls_config = Arc::new(build_tls_config(&args)?);
-    let netrc = load_netrc(&args)?.map(Arc::new);
+    let args = Arc::new(args);
+    let mut overall_success = true;
+    let mut first_exit_code: Option<u8> = None;
+    let max_retries = if args.retries == 0 { u64::MAX } else { args.retries };
 
     if !args.json_parse && args.max_concurrent > 1 && urls.len() > 1 {
         let mut jobs = Vec::with_capacity(urls.len());
@@ -3298,7 +3752,8 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                     let cred_scope = CredentialScope::from_url(&url);
                     jobs.push(DownloadJob {
                         url,
-                        args: args.clone(),
+                        args: Arc::clone(&args),
+                        output_override: None,
                         expected_size_override: None,
                         expected_sha256: None,
                         cred_scope,
@@ -3306,23 +3761,17 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                 },
                 Err(e) => {
                     let _ = first_exit_code.get_or_insert(EXIT_CLI_OR_CONFIG);
-                    eprintln!("Error parsing URL '{url_str}': {e}");
+                    eprintln!(
+                        "Error parsing URL '{}': {e}",
+                        terminal_safe(&redact_url_str(url_str, args.debug_secrets))
+                    );
                     overall_success = false;
                 },
             }
         }
-        let (failed, batch_code) = run_batch_parallel(
-            jobs,
-            args.max_concurrent,
-            args.max_concurrent_per_domain,
-            &mut client_cache,
-            hsts_db,
-            &mut used_filenames,
-            &tls_config,
-            netrc.as_ref(),
-            &mut rl_tracker,
-        )
-        .await;
+        let (failed, batch_code) =
+            run_batch_parallel(jobs, args.max_concurrent, args.max_concurrent_per_domain, &mut ctx)
+                .await;
         if failed > 0 {
             if let Some(code) = batch_code {
                 let _ = first_exit_code.get_or_insert(code);
@@ -3344,7 +3793,10 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
             Ok(u) => u,
             Err(e) => {
                 let _ = first_exit_code.get_or_insert(EXIT_CLI_OR_CONFIG);
-                eprintln!("Error parsing URL '{url_str}': {e}");
+                eprintln!(
+                    "Error parsing URL '{}': {e}",
+                    terminal_safe(&redact_url_str(url_str, args.debug_secrets))
+                );
                 overall_success = false;
                 continue;
             },
@@ -3353,57 +3805,36 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
         let cred_scope = CredentialScope::from_url(&url);
 
         if !args.quiet {
-            eprintln!("Starting download: {url}");
+            eprintln!(
+                "Starting download: {}",
+                terminal_safe(&redact_url(&url, args.debug_secrets))
+            );
         }
 
         if args.json_parse {
             let mut attempt = 0;
             loop {
-                let current_args = args.clone();
-                let mut attempt_used_filenames = used_filenames.clone();
-
                 let result = async {
                     let resolved = resolve_final_url_and_client(
                         url.clone(),
-                        &current_args,
-                        &mut client_cache,
-                        hsts_db,
-                        &tls_config,
+                        &args,
+                        &mut ctx,
                         cred_scope.as_ref(),
-                        netrc.as_deref(),
                         None,
-                        &mut rl_tracker,
                     )
                     .await?;
-                    if current_args.verbose && resolved.final_url != url {
-                        eprintln!("Final URL: {}", resolved.final_url);
+                    if args.verbose && resolved.final_url != url {
+                        eprintln!(
+                            "Final URL: {}",
+                            terminal_safe(&redact_url(&resolved.final_url, args.debug_secrets))
+                        );
                     }
-                    process_json_downloads(
-                        &resolved.client,
-                        &resolved.final_url,
-                        resolved.prefetched_get,
-                        resolved.redirect_scope,
-                        resolved.redirect_count,
-                        &current_args,
-                        &mut client_cache,
-                        hsts_db,
-                        &mut attempt_used_filenames,
-                        &mut dir_cache,
-                        &tls_config,
-                        cred_scope.as_ref(),
-                        netrc.as_ref(),
-                        resolved.same_host,
-                        &mut rl_tracker,
-                    )
-                    .await
+                    process_json_downloads(resolved, &args, &mut ctx, cred_scope.as_ref()).await
                 }
                 .await;
 
                 match result {
-                    Ok(()) => {
-                        used_filenames = attempt_used_filenames;
-                        break;
-                    },
+                    Ok(()) => break,
                     Err(e) => {
                         if is_permanent_error(&e) || attempt >= max_retries {
                             let _ = first_exit_code.get_or_insert_with(|| classify_exit_code(&e));
@@ -3411,15 +3842,15 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
                             overall_success = false;
                             break;
                         }
-                        client_cache.clear();
+                        ctx.clear_clients();
                         eprintln!(
                             "Error: {}. Retrying (attempt {}/{})...",
                             e,
                             attempt + 1,
-                            if current_args.retries == 0 {
+                            if args.retries == 0 {
                                 "\u{221e}".to_string()
                             } else {
-                                current_args.retries.to_string()
+                                args.retries.to_string()
                             }
                         );
                         attempt += 1;
@@ -3438,25 +3869,20 @@ async fn run_with_args(args: Args, hsts_db: &mut HstsMap) -> Result<()> {
             continue;
         }
 
-        if let Err(e) = download_one_with_retries(
-            &url,
-            &args,
-            None,
-            None,
-            &mut client_cache,
-            hsts_db,
-            &mut used_filenames,
-            None,
-            &mut dir_cache,
-            &tls_config,
-            cred_scope.as_ref(),
-            netrc.as_deref(),
-            &mut rl_tracker,
-        )
-        .await
-        {
+        let job = DownloadJob {
+            url: url.clone(),
+            args: Arc::clone(&args),
+            output_override: None,
+            expected_size_override: None,
+            expected_sha256: None,
+            cred_scope,
+        };
+        if let Err(e) = download_one_with_retries(&job, &mut ctx).await {
             let _ = first_exit_code.get_or_insert_with(|| classify_exit_code(&e));
-            eprintln!("Failed to download {url}: {e:#}");
+            eprintln!(
+                "Failed to download {}: {e:#}",
+                terminal_safe(&redact_url(&url, args.debug_secrets))
+            );
             overall_success = false;
         }
         if !args.quiet && urls.len() > 1 {
@@ -3764,14 +4190,6 @@ fn parse_content_disposition_header(header_value: &str) -> Option<String> {
     None
 }
 
-// Percent-decode a string. Wraps the percent_encoding crate (already a transitive
-// dep via the url crate). Returns a String for caller convenience.
-// Lossy UTF-8 conversion is used so invalid byte sequences become U+FFFD instead
-// of erroring — matches the prior behavior.
-fn percent_decode_str(input: &str) -> String {
-    percent_encoding::percent_decode(input.as_bytes()).decode_utf8_lossy().into_owned()
-}
-
 fn sanitize_filename(filename: &str) -> String {
     // 1. Manually handle both / and \ as separators for cross-platform robustness
     let filename = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
@@ -3861,13 +4279,15 @@ fn filename_from_url(url: &Url) -> String {
     // Pick the last raw path segment BEFORE percent-decoding: decoding first
     // would let an encoded '/' (%2F) change which segment is chosen. Note that
     // url.path() never contains the query or fragment, so there is nothing to
-    // split off at '?' or '#'; splitting after decoding used to truncate
-    // legitimate filenames containing encoded '?' or '#' (sanitize_filename
-    // neutralizes those characters instead).
+    // split off at '?' or '#'. Strict UTF-8 decoding prevents distinct invalid
+    // byte sequences from collapsing onto identical U+FFFD filenames; non-UTF-8
+    // segments fall back to the raw ASCII percent-encoded segment.
     let raw_segment =
         url.path().rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("index.html");
-    let decoded = percent_decode_str(raw_segment);
-    sanitize_filename(&decoded)
+    match percent_encoding::percent_decode(raw_segment.as_bytes()).decode_utf8() {
+        Ok(decoded) => sanitize_filename(&decoded),
+        Err(_) => sanitize_filename(raw_segment),
+    }
 }
 
 /// Read the personalization key from config file
@@ -3940,6 +4360,7 @@ fn generate_deterministic_temp_filename(
     parent_dir: &Path,
     temp_name_len: usize,
     debug: bool,
+    debug_secrets: bool,
 ) -> PathBuf {
     let personalization_key = read_personalization_key();
     let domain_version = "temp-filename-v2";
@@ -3960,9 +4381,14 @@ fn generate_deterministic_temp_filename(
             env!("CARGO_PKG_NAME"),
             domain_version
         );
-        eprintln!("[DEBUG]   personalization_key: {personalization_key:?}");
+        if debug_secrets {
+            eprintln!("[DEBUG]   personalization_key: {personalization_key:?}");
+        } else {
+            eprintln!("[DEBUG]   personalization_key: [Redacted]");
+        }
         eprintln!("[DEBUG]   target length: {temp_name_len}");
-        eprintln!("[DEBUG]   url: {:?}", canonical_url.as_str());
+        let display_url = redact_url(canonical_url, debug_secrets);
+        eprintln!("[DEBUG]   url: {:?}", terminal_safe(&display_url));
         eprintln!("[DEBUG]   filename: {actual_filename:?}");
     }
 
@@ -4008,9 +4434,8 @@ fn generate_deterministic_temp_filename(
 /// Check if a Content-Type indicates textual content that is safe to write to a terminal.
 /// Matches text/* and common textual application types like application/json, application/xml, etc.
 fn is_text_content_type(content_type: Option<&str>) -> bool {
-    let ct = match content_type {
-        Some(ct) => ct,
-        None => return false,
+    let Some(ct) = content_type else {
+        return false;
     };
 
     // Extract the media type (before any parameters like charset)
@@ -4049,26 +4474,31 @@ fn is_text_content_type(content_type: Option<&str>) -> bool {
         || media_type.ends_with("+xml")
 }
 
-fn validate_url(url: &Url, insecure: bool) -> Result<()> {
+fn validate_url(url: &Url, allow_http: bool, debug_secrets: bool) -> Result<()> {
     match url.scheme() {
         "https" => Ok(()),
         "http" => {
-            if insecure {
+            if allow_http {
                 Ok(())
             } else {
-                Err(PermanentError::InsecureUrl(url.to_string()).into())
+                Err(PermanentError::InsecureUrl(redact_url(url, debug_secrets).into_owned()).into())
             }
         },
         scheme => Err(PermanentError::UnsupportedScheme(scheme.to_string()).into()),
     }
 }
 
-fn determine_filename(args: &Args, url: &Url, content_disposition: Option<&str>) -> String {
-    if let Some(ref output) = args.output {
+fn determine_filename(
+    args: &Args,
+    output_override: Option<&str>,
+    url: &Url,
+    content_disposition: Option<&str>,
+) -> String {
+    if let Some(output) = output_override.or(args.output.as_deref()) {
         if args.debug {
             eprintln!("[DEBUG] Filename source: --output argument");
         }
-        return output.clone();
+        return output.to_string();
     }
     if let Some(cd) = content_disposition
         && let Some(filename) = parse_content_disposition_header(cd)
@@ -4104,8 +4534,8 @@ fn is_block_or_char_device(mode: u32) -> Option<&'static str> {
 
 /// Post-open check: `fstat()` the open file descriptor for TOCTOU protection.
 /// Verifies the file is not a block/char device after opening.
-/// When appending, also verifies the file owner matches the current process UID
-/// (unless `insecure_owner` is true).
+/// When `check_owner` is true (all preexisting opens), also verifies the file
+/// owner matches the current process UID (unless `insecure_owner` is true).
 #[cfg(unix)]
 fn check_file_after_open(
     file: &File,
@@ -4198,6 +4628,15 @@ fn percent_f64(part: u64, total: u64) -> f64 {
     (part as f64 / total as f64) * 100.0
 }
 
+/// Remote metadata and attempt flags passed to `evaluate_local_target`.
+#[derive(Debug, Clone, Copy, Default)]
+struct TargetEvalMeta<'a> {
+    expected_length: Option<u64>,
+    last_modified: Option<&'a str>,
+    expected_sha256: Option<&'a str>,
+    force_resume: bool,
+}
+
 /// Inspect existing `output_info` (checked first) and `temp_info` (checked second)
 /// to decide whether the download is already complete, prohibited by conflict rules,
 /// or should proceed from `start_byte` (with or without `force_truncate`).
@@ -4215,11 +4654,13 @@ fn evaluate_local_target(
     output_info: Option<&FileInfo>,
     temp_info: Option<&FileInfo>,
     args: &Args,
-    expected_length: Option<u64>,
-    last_modified: Option<&str>,
-    expected_sha256: Option<&str>,
+    meta: TargetEvalMeta<'_>,
     dir_cache: &mut DirCache,
 ) -> Result<LocalTargetAction> {
+    let expected_length = meta.expected_length;
+    let last_modified = meta.last_modified;
+    let expected_sha256 = meta.expected_sha256;
+    let resume = args.resume || meta.force_resume;
     // When -N (--newer) is active, it takes precedence over --overwrite so that
     // `rget --overwrite -N` and `rget --overwrite -c -N` still honor timestamp
     // checks and partial resume rather than forcing an unconditional re-download.
@@ -4253,7 +4694,7 @@ fn evaluate_local_target(
                     }
                     // If --continue is also set and local file is smaller, let resume
                     // logic below pick up from out_info.size instead of restarting at 0!
-                    if !(args.resume && out_info.is_regular && out_info.size < total) {
+                    if !(resume && out_info.is_regular && out_info.size < total) {
                         if args.verbose {
                             eprintln!(
                                 "Local file size ({}) differs from server ({}), downloading entire file.",
@@ -4273,14 +4714,14 @@ fn evaluate_local_target(
                         );
                     }
                     return Ok(LocalTargetAction::AlreadyComplete);
-                } else if !args.resume {
+                } else if !resume {
                     newer_forces_restart = true;
                 }
             } else {
                 if args.verbose {
                     eprintln!("Server file is newer than local file, proceeding with download.");
                 }
-                if !(args.resume
+                if !(resume
                     && out_info.is_regular
                     && expected_length.is_some_and(|total| out_info.size < total))
                 {
@@ -4293,10 +4734,10 @@ fn evaluate_local_target(
                     "[DEBUG] -N --no-if-modified-since: No Last-Modified from HEAD, proceeding with download"
                 );
             }
-            if !args.resume {
+            if !resume {
                 newer_forces_restart = true;
             }
-        } else if !args.resume {
+        } else if !resume {
             // Wget behavior: force byte-0 If-Modified-Since check on GET when HEAD lacked
             // Last-Modified or local file has no mtime, and we are not resuming (--continue).
             newer_forces_restart = true;
@@ -4305,7 +4746,7 @@ fn evaluate_local_target(
 
     // Whether a valid partial temp file is available to resume in --temp --continue mode.
     let has_resumable_temp = temp_path.is_some()
-        && args.resume
+        && resume
         && !force_overwrite
         && temp_info.as_ref().is_some_and(|t| {
             t.is_regular && t.size > 0 && expected_length.is_none_or(|total| t.size < total)
@@ -4315,7 +4756,7 @@ fn evaluate_local_target(
         let existing_size = out_info.size;
 
         if out_info.is_regular
-            && args.resume
+            && resume
             && !newer_forces_restart
             && !force_overwrite
             && !has_resumable_temp
@@ -4352,7 +4793,7 @@ fn evaluate_local_target(
         // Note: -N takes precedence over --overwrite here, so `!force_overwrite` is always true.
         if out_info.is_regular
             && args.newer
-            && args.resume
+            && resume
             && !newer_forces_restart
             && !force_overwrite
             && let Some(total) = expected_length
@@ -4376,14 +4817,14 @@ fn evaluate_local_target(
             newer_forces_restart = true;
         }
 
-        if !args.resume && !args.overwrite && !args.newer {
+        if !resume && !args.overwrite && !args.newer {
             return Err(PermanentError::FileAlreadyExists(output_path.to_path_buf()).into());
         }
     }
 
     if let Some(tp) = temp_path {
         if let Some(t_info) = temp_info
-            && args.resume
+            && resume
             && !force_overwrite
             && t_info.is_regular
         {
@@ -4413,13 +4854,14 @@ fn evaluate_local_target(
                             tp.display()
                         );
                     }
-                    if let Some(expected) = expected_sha256 {
-                        verify_sha256_file(tp, expected, args.quiet, dir_cache)?;
-                    }
-                    if args.server_timestamps {
-                        apply_server_timestamp(tp, last_modified, args.debug, dir_cache);
-                    }
-                    perform_atomic_move(tp, output_path, args, dir_cache)?;
+                    finalize_existing_temp_file(
+                        tp,
+                        output_path,
+                        args,
+                        last_modified,
+                        expected_sha256,
+                        dir_cache,
+                    )?;
                     return Ok(LocalTargetAction::AlreadyComplete);
                 }
                 if !args.quiet {
@@ -4441,7 +4883,7 @@ fn evaluate_local_target(
             return Ok(LocalTargetAction::Proceed { start_byte: 0, force_truncate: true });
         }
 
-        if temp_info.is_some() && !args.resume && !force_overwrite {
+        if temp_info.is_some() && !resume && !force_overwrite {
             if !args.quiet {
                 eprintln!(
                     "Existing temp file '{}' found, starting fresh (use --continue to resume)",
@@ -4452,7 +4894,7 @@ fn evaluate_local_target(
             eprintln!(
                 "[DEBUG] Temp file state: Exists={}, Resume={}, Overwrite={} (ForceOverwrite={}). Start Byte: 0",
                 temp_info.is_some(),
-                args.resume,
+                resume,
                 args.overwrite,
                 force_overwrite
             );
@@ -4465,7 +4907,7 @@ fn evaluate_local_target(
         if newer_forces_restart {
             return Ok(LocalTargetAction::Proceed { start_byte: 0, force_truncate: true });
         }
-        if args.resume && !force_overwrite && out_info.is_regular {
+        if resume && !force_overwrite && out_info.is_regular {
             let start_byte = out_info.size;
             if let Some(total) = expected_length {
                 if !args.quiet {
@@ -4635,19 +5077,46 @@ fn normalize_path_lexically(path: &Path) -> PathBuf {
     if normalized.as_os_str().is_empty() { PathBuf::from(".") } else { normalized }
 }
 
+/// Clear `O_NONBLOCK` on a verified open file descriptor via safe `rustix` fcntl.
+#[cfg(unix)]
+fn clear_nonblock_flag(file: &std::fs::File) -> std::io::Result<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    let flags = fcntl_getfl(file).map_err(std::io::Error::from)?;
+    if flags.contains(OFlags::NONBLOCK) {
+        fcntl_setfl(file, flags - OFlags::NONBLOCK).map_err(std::io::Error::from)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn file_dev_ino(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_dev_ino(_file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    Ok((0, 0))
+}
+
 /// Get (or open and cache) the Dir handle for `parent`, keyed by its lexical
 /// normalization so "./a", "a/./" and "a//" all map to one cache entry. Paths
 /// containing `..` are keyed verbatim (see `normalize_path_lexically`: `..` is not
 /// folded because it must be resolved by the OS, symlinks included).
 fn get_cached_dir<'a>(cache: &'a mut DirCache, parent: &Path) -> std::io::Result<&'a Dir> {
     let key = normalize_path_lexically(parent);
-    if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key.clone()) {
-        let dir = Dir::open_ambient_dir(e.key(), cap_std::ambient_authority())?;
-        e.insert(dir);
+    match cache.entry(key) {
+        std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let dir = Dir::open_ambient_dir(e.key(), cap_std::ambient_authority())?;
+            Ok(e.insert(dir))
+        },
     }
-    Ok(cache.get(&key).unwrap())
 }
 
+#[cfg(test)]
 fn open_file_securely(
     path: &Path,
     args: &Args,
@@ -4655,30 +5124,46 @@ fn open_file_securely(
     force_truncate: bool,
     cache: &mut DirCache,
 ) -> Result<(std::fs::File, bool)> {
+    let parent = safe_parent(path);
+    let dir = get_cached_dir(cache, parent)?.try_clone()?;
+    open_file_securely_in_dir(
+        &dir,
+        path,
+        args,
+        start_byte,
+        force_truncate,
+        args.overwrite,
+        args.resume,
+    )
+}
+
+fn open_file_securely_in_dir(
+    dir: &Dir,
+    path: &Path,
+    args: &Args,
+    start_byte: u64,
+    force_truncate: bool,
+    allow_overwrite: bool,
+    allow_resume: bool,
+) -> Result<(std::fs::File, bool)> {
+    const MAX_ATTEMPTS: u32 = 3;
     use std::io::{Error, ErrorKind};
 
-    let parent = safe_parent(path);
     let filename = path
         .file_name()
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Path has no filename"))?;
-    let dir = get_cached_dir(cache, parent)?;
 
     let is_append = start_byte > 0 && !force_truncate;
-    let authorized_replace = args.overwrite || args.resume || args.newer || force_truncate;
-
-    // Parsed once; applied to every open attempt below.
+    let authorized_replace = allow_overwrite || allow_resume || args.newer || force_truncate;
     #[cfg(unix)]
-    let file_mode = args.filemode.as_deref().and_then(|s| u32::from_str_radix(s, 8).ok());
+    let file_mode = args.filemode;
 
-    const MAX_ATTEMPTS: u32 = 3;
-
-    // Using an unbounded range `1..` guarantees to the compiler that the loop
-    // only exits via `return`, eliminating the need for `unreachable!()` at the end.
     for attempt in 1.. {
         let can_retry = attempt < MAX_ATTEMPTS;
 
         // -- 1. Classify whatever currently sits at the destination --
-        let (file_existed, existing_is_regular) = match dir.symlink_metadata(filename) {
+        let (file_existed, existing_is_regular, existing_uid) = match dir.symlink_metadata(filename)
+        {
             Ok(metadata) => {
                 let ft = metadata.file_type();
                 if ft.is_symlink() {
@@ -4692,7 +5177,7 @@ fn open_file_securely(
                     .into());
                 }
                 #[cfg(unix)]
-                {
+                let uid = {
                     use cap_std::fs::MetadataExt;
                     // Early, user-friendly rejection only; authoritative check is post-open.
                     match is_block_or_char_device(metadata.mode()) {
@@ -4708,58 +5193,110 @@ fn open_file_securely(
                         },
                         None => {},
                     }
-                }
-                (true, ft.is_file())
+                    metadata.uid()
+                };
+                #[cfg(not(unix))]
+                let uid: u32 = 0;
+                (true, ft.is_file(), uid)
             },
-            Err(e) if e.kind() == ErrorKind::NotFound => (false, false),
+            Err(e) if e.kind() == ErrorKind::NotFound => (false, false, 0),
             Err(e) => return Err(e.into()),
         };
 
         // -- 2. Pick the open strategy --
         let mut opts = OpenOptions::new();
         opts.write(true);
+
+        // State machine returning: (opened_preexisting, used_excl)
+        let (opened_preexisting, used_excl) = match (
+            is_append,
+            file_existed,
+            existing_is_regular,
+            authorized_replace,
+        ) {
+            // Appending to an existing file.
+            (true, _, _, _) => {
+                opts.append(true);
+                (true, false)
+            },
+            // Unauthorized to clobber existing target.
+            (false, true, _, false) => {
+                return Err(Error::new(ErrorKind::AlreadyExists, "Destination exists").into());
+            },
+            // Authorized to replace an existing regular file: verify owner UID
+            // (unless --insecure-owner) before unlinking and recreating via O_EXCL.
+            (false, true, true, true) => {
+                #[cfg(unix)]
+                if !args.insecure_owner {
+                    let process_uid = rustix::process::getuid().as_raw();
+                    if existing_uid != process_uid {
+                        return Err(PermanentError::FileOwnerMismatch {
+                            path: path.to_path_buf(),
+                            expected_uid: process_uid,
+                            actual_uid: existing_uid,
+                        }
+                        .into());
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = existing_uid;
+                if let Err(e) = dir.remove_file(filename)
+                    && e.kind() != ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
+                opts.create_new(true);
+                (false, true)
+            },
+            // Pre-existing non-regular file (e.g. FIFO): reject when --filemode is set
+            // (permissions cannot be enforced on an existing object) or when the filename
+            // was not explicitly provided via -O/--output.
+            (false, true, false, true) => {
+                #[cfg(unix)]
+                if file_mode.is_some() {
+                    return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "Refusing to open pre-existing non-regular file '{}' when --filemode is set",
+                                path.display()
+                            ),
+                        )
+                        .into());
+                }
+                if args.output.is_none() {
+                    return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "Refusing to write to pre-existing non-regular file '{}' without explicit --output",
+                                path.display()
+                            ),
+                        )
+                        .into());
+                }
+                (true, false)
+            },
+
+            // Nothing exists yet: create brand-new file safely with O_EXCL.
+            (false, false, _, _) => {
+                opts.create_new(true);
+                (false, true)
+            },
+        };
+
         #[cfg(unix)]
         {
             use cap_std::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW);
+            let mut flags = libc::O_NOCTTY | libc::O_NOFOLLOW;
+            if opened_preexisting {
+                // Prevent openat() from blocking indefinitely on a readerless FIFO or
+                // triggering blocking device open before post-open fstat validation.
+                flags |= libc::O_NONBLOCK;
+            }
+            opts.custom_flags(flags);
             if let Some(m) = file_mode {
                 opts.mode(m);
             }
         }
-
-        // State machine returning: (opened_preexisting, used_excl)
-        let (opened_preexisting, used_excl) =
-            match (is_append, file_existed, existing_is_regular, authorized_replace) {
-                // Appending to an existing file.
-                (true, _, _, _) => {
-                    opts.append(true);
-                    (true, false)
-                },
-                // Unauthorized to clobber existing target.
-                (false, true, _, false) => {
-                    return Err(Error::new(ErrorKind::AlreadyExists, "Destination exists").into());
-                },
-                // Authorized to replace an existing regular file: unlink and recreate via O_EXCL
-                // to avoid writing through old/hard-linked inodes or failing on ownership.
-                (false, true, true, true) => {
-                    if let Err(e) = dir.remove_file(filename)
-                        && e.kind() != ErrorKind::NotFound
-                    {
-                        return Err(e.into());
-                    }
-                    opts.create_new(true);
-                    (false, true)
-                },
-                // Authorized to write to existing non-regular file (e.g. FIFO): open without
-                // O_CREAT or O_TRUNC so a raced regular file isn't truncated before fstat check.
-                (false, true, false, true) => (true, false),
-
-                // Nothing exists yet: create brand-new file safely with O_EXCL.
-                (false, false, _, _) => {
-                    opts.create_new(true);
-                    (false, true)
-                },
-            };
 
         // -- 3. Open and handle creation/removal races --
         let cap_file = match dir.open_with(filename, &opts) {
@@ -4773,7 +5310,7 @@ fn open_file_securely(
                 if is_recoverable_race && authorized_replace && can_retry {
                     continue; // Lost a race while authorized to replace: re-classify and retry.
                 }
-                return Err(e.into()); // Fail closed on unauthorized races, ELOOP, etc.
+                return Err(e.into()); // Fail closed on unauthorized races, ELOOP, ENXIO, etc.
             },
         };
 
@@ -4781,7 +5318,8 @@ fn open_file_securely(
 
         // -- 4. Post-open TOCTOU verification on the real file descriptor --
         if opened_preexisting {
-            check_file_after_open(&std_file, path, is_append, args.insecure_owner)?;
+            // Always verify UID ownership on any preexisting open (regular file or FIFO).
+            check_file_after_open(&std_file, path, true, args.insecure_owner)?;
 
             let ft = std_file.metadata()?.file_type();
             if ft.is_dir() {
@@ -4801,29 +5339,39 @@ fn open_file_securely(
                 }
                 continue;
             }
+
+            #[cfg(unix)]
+            clear_nonblock_flag(&std_file)?;
         }
 
         return Ok((std_file, file_existed));
     }
 
-    unreachable!() // Note: Only needed if Rust version < 1.78, otherwise `for attempt in 1..` diverges automatically, or use `loop` with a counter.
+    unreachable!()
 }
 
 /// Because cap-std does not expose Linux's renameat2 (with `RENAME_NOREPLACE`), we use a hybrid
 /// approach here. We extract the raw file descriptors from our cap-std handles to pass to rustix
-/// on Linux. For macOS and Windows, we use cap-std's sandboxed .`hard_link()` and .`rename()`.
+/// on Linux/Android. For other platforms (or filesystems without `RENAME_NOREPLACE`), we use
+/// cap-std's sandboxed `.hard_link()` + `.remove_file()` (or `.rename()` when overwrite is allowed).
+#[cfg(test)]
 fn perform_atomic_move(
     temp_path: &Path,
     target_path: &Path,
     args: &Args,
     cache: &mut DirCache,
 ) -> Result<PathBuf, anyhow::Error> {
-    // Only explicit --overwrite (or -N when updating an existing file, which sets
-    // effective_args.overwrite = true) may replace an existing destination file.
-    // --continue (args.resume) or transient auto-retries in --temp mode MUST NOT
-    // disable atomic no-clobber TOCTOU protection on target_path!
-    let allow_overwrite = args.overwrite;
+    perform_atomic_move_checked(temp_path, target_path, args.overwrite, args.quiet, None, cache)
+}
 
+fn perform_atomic_move_checked(
+    temp_path: &Path,
+    target_path: &Path,
+    allow_overwrite: bool,
+    quiet: bool,
+    expected_inode: Option<(u64, u64)>,
+    cache: &mut DirCache,
+) -> Result<PathBuf, anyhow::Error> {
     let try_move = |src: &Path, dst: &Path, cache: &mut DirCache| -> std::io::Result<()> {
         let parent_from = safe_parent(src);
         let parent_to = safe_parent(dst);
@@ -4840,10 +5388,26 @@ fn perform_atomic_move(
         let key_from = normalize_path_lexically(parent_from);
         let key_to = normalize_path_lexically(parent_to);
 
-        let dir_from = cache.get(&key_from).unwrap();
-        let dir_to = cache.get(&key_to).unwrap();
+        let dir_from = cache.get(&key_from).expect("parent_from cached above");
+        let dir_to = cache.get(&key_to).expect("parent_to cached above");
 
-        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        // Verify inode continuity when moving a hash-verified or fd-validated temp file
+        // so a local attacker cannot swap `file_from` between verification and rename.
+        #[cfg(unix)]
+        if let Some((exp_dev, exp_ino)) = expected_inode {
+            use cap_std::fs::MetadataExt;
+            let meta = dir_from.symlink_metadata(file_from)?;
+            if !meta.file_type().is_file() || (meta.dev(), meta.ino()) != (exp_dev, exp_ino) {
+                return Err(std::io::Error::other(format!(
+                    "Temp file '{}' changed identity before atomic move (TOCTOU detected)",
+                    src.display()
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = expected_inode;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use std::os::fd::AsFd;
 
@@ -4874,62 +5438,13 @@ fn perform_atomic_move(
                 Err(rustix::io::Errno::EXIST) => {
                     return Err(std::io::Error::from(rustix::io::Errno::EXIST));
                 },
-                Err(rustix::io::Errno::XDEV)
-                | Err(
-                    rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL,
-                ) => {},
-                Err(e) => return Err(std::io::Error::from(e)),
-            }
-        }
-
-        #[cfg(target_os = "android")]
-        {
-            use std::os::fd::AsFd;
-
-            use rustix::fs::RenameFlags;
-
-            let noreplace_result = rustix::fs::renameat_with(
-                dir_from.as_fd(),
-                file_from,
-                dir_to.as_fd(),
-                file_to,
-                RenameFlags::NOREPLACE,
-            );
-
-            match noreplace_result {
-                Ok(_) => return Ok(()),
-                Err(rustix::io::Errno::EXIST) if allow_overwrite => {
-                    match rustix::fs::renameat_with(
-                        dir_from.as_fd(),
-                        file_from,
-                        dir_to.as_fd(),
-                        file_to,
-                        RenameFlags::empty(),
-                    ) {
-                        Ok(_) => return Ok(()),
-                        Err(e) => return Err(std::io::Error::from(e)),
-                    }
-                },
-                Err(rustix::io::Errno::EXIST) => {
-                    return Err(std::io::Error::from(rustix::io::Errno::EXIST));
-                },
                 Err(
-                    rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL,
+                    rustix::io::Errno::XDEV
+                    | rustix::io::Errno::NOSYS
+                    | rustix::io::Errno::NOTSUP
+                    | rustix::io::Errno::INVAL,
                 ) => {},
-                Err(rustix::io::Errno::XDEV) => {},
                 Err(e) => return Err(std::io::Error::from(e)),
-            }
-
-            if allow_overwrite {
-                return dir_from.rename(file_from, dir_to, file_to);
-            } else {
-                if dir_to.symlink_metadata(file_to).is_ok() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "target exists and atomic no-replace is unsupported on this filesystem",
-                    ));
-                }
-                return dir_from.rename(file_from, dir_to, file_to);
             }
         }
 
@@ -4938,7 +5453,17 @@ fn perform_atomic_move(
         } else {
             match dir_from.hard_link(file_from, dir_to, file_to) {
                 Ok(()) => {
-                    let _ = dir_from.remove_file(file_from);
+                    // Best-effort unlink of the temp link; warn explicitly on failure
+                    // because a lingering hard link would alias the finalized file.
+                    if let Err(e) = dir_from.remove_file(file_from)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        eprintln!(
+                            "Warning: Failed to remove temporary hard link '{}' after moving to '{}': {e}",
+                            src.display(),
+                            dst.display()
+                        );
+                    }
                     Ok(())
                 },
                 Err(e) => Err(e),
@@ -4960,7 +5485,7 @@ fn perform_atomic_move(
             if truncated == target_path {
                 return Err(PermanentError::FilenameTooLong.into());
             }
-            if !args.quiet {
+            if !quiet {
                 eprintln!("Filename too long, retrying with: {}", truncated.display());
             }
             match try_move(temp_path, &truncated, cache) {
@@ -5230,12 +5755,11 @@ fn set_file_mtime(path: &Path, server_time: SystemTime, cache: &mut DirCache) ->
 
     let dur =
         server_time.duration_since(UNIX_EPOCH).context("Server timestamp is before Unix epoch")?;
+    let tv_sec = TryFrom::try_from(dur.as_secs())
+        .context("Server timestamp out of platform time_t range")?;
     let times = Timestamps {
-        last_access: Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_OMIT as _ },
-        last_modification: Timespec {
-            tv_sec: dur.as_secs() as _,
-            tv_nsec: dur.subsec_nanos().into(),
-        },
+        last_access: Timespec { tv_sec: 0, tv_nsec: rustix::fs::UTIME_OMIT },
+        last_modification: Timespec { tv_sec, tv_nsec: dur.subsec_nanos().into() },
     };
 
     let parent = safe_parent(path);
@@ -5422,7 +5946,7 @@ fn path_exists_via_cache(path: &Path, cache: &mut DirCache) -> std::io::Result<b
 }
 
 /// Evaluate a simplified jq-like path expression against a `serde_json::Value`.
-/// Supports: .field, .field[], .field[].subfield, .field[N], chained paths.
+/// Supports: `.field`, `.field[]`, `.field[].subfield`, `.field[N]`, chained paths.
 /// Returns a list of matching leaf values as strings.
 fn json_path_extract(value: &serde_json::Value, path: &str) -> Result<Vec<String>> {
     let path = path.trim();
@@ -5482,10 +6006,13 @@ fn parse_quoted_jq_string(input: &str) -> Result<(String, &str)> {
 }
 
 /// Parse a jq-like path into segments.
+///
 /// Examples:
-///   ".assets[].`browser_download_url`" -> [Field("assets"), `ArrayIter`, `Field("browser_download_url`")]
-///   ".digest" -> [Field("digest")]
-///   ".data[0].url" -> [Field("data"), ArrayIndex(0), Field("url")]
+/// ```text
+/// ".assets[].browser_download_url" -> [Field("assets"), ArrayIter, Field("browser_download_url")]
+/// ".digest"                        -> [Field("digest")]
+/// ".data[0].url"                   -> [Field("data"), ArrayIndex(0), Field("url")]
+/// ```
 fn parse_jq_path(path: &str) -> Result<Vec<JqSegment>> {
     let mut s = path.trim();
     if s.is_empty() || s == "." {
@@ -5682,15 +6209,9 @@ fn parse_digest_field(digest: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Compute SHA256 hex digest of a file.
-/// Uses `DirCache` for TOCTOU-safe reopening on Linux.
-fn sha256_file(path: &Path, cache: &mut DirCache) -> Result<String> {
-    let mut file = open_for_read(path, cache).map_err(|e| {
-        with_exit_code(
-            EXIT_FILE_READ,
-            anyhow::Error::from(e).context("Failed to open file for hash verification"),
-        )
-    })?;
+/// Compute SHA256 hex digest directly from an already-open regular file descriptor.
+fn sha256_fd(file: &mut std::fs::File) -> Result<String> {
+    file.seek(SeekFrom::Start(0)).map_err(|e| with_exit_code(EXIT_FILE_READ, e))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
@@ -5707,6 +6228,43 @@ fn sha256_file(path: &Path, cache: &mut DirCache) -> Result<String> {
     }))
 }
 
+/// Compute SHA256 hex digest of a file.
+/// Uses `DirCache` for TOCTOU-safe reopening on Linux.
+fn sha256_file(path: &Path, cache: &mut DirCache) -> Result<String> {
+    let mut file = open_for_read(path, cache).map_err(|e| {
+        with_exit_code(
+            EXIT_FILE_READ,
+            anyhow::Error::from(e).context("Failed to open file for hash verification"),
+        )
+    })?;
+    sha256_fd(&mut file)
+}
+
+/// Open a regular file read-only through a pinned `Dir` handle with `O_NOFOLLOW | O_NOCTTY | O_NONBLOCK`.
+/// Rejects non-regular files (FIFOs, devices, directories, sockets) via post-open `fstat`
+/// and clears `O_NONBLOCK` before returning.
+fn open_for_read_in_dir(dir: &Dir, filename: &std::ffi::OsStr) -> std::io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let std_file = dir.open_with(filename, &opts)?.into_std();
+    if !std_file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "Refusing to read non-regular file for hash verification",
+        ));
+    }
+    #[cfg(unix)]
+    clear_nonblock_flag(&std_file)?;
+    Ok(std_file)
+}
+
 /// Open a file read-only using the `DirCache` for TOCTOU safety.
 /// Unified across all operating systems using cap-std.
 fn open_for_read(path: &Path, cache: &mut DirCache) -> std::io::Result<std::fs::File> {
@@ -5715,23 +6273,82 @@ fn open_for_read(path: &Path, cache: &mut DirCache) -> std::io::Result<std::fs::
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "Path has no filename")
     })?;
 
-    // 1. Ensure the directory is securely cached
     let dir = get_cached_dir(cache, parent)?;
+    open_for_read_in_dir(dir, filename)
+}
 
-    // 2. Set up OpenOptions for read-only
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-
-    #[cfg(unix)]
-    {
-        use cap_std::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW);
+/// Verify SHA256 of an open file descriptor against an expected hex hash.
+fn verify_sha256_fd(
+    file: &mut std::fs::File,
+    display_path: &Path,
+    expected_hex: &str,
+    quiet: bool,
+) -> Result<()> {
+    if !quiet {
+        eprintln!("Verifying SHA256 for '{}'...", display_path.display());
     }
+    let actual_hash = sha256_fd(file)?;
+    let expected_lower = expected_hex.to_lowercase();
+    if actual_hash != expected_lower {
+        return Err(PermanentError::JsonHashMismatch {
+            file: display_path.display().to_string(),
+            expected: expected_lower,
+            actual: actual_hash,
+        }
+        .into());
+    }
+    if !quiet {
+        eprintln!("SHA256 OK: {} {}", actual_hash, display_path.display());
+    }
+    Ok(())
+}
 
-    // 3. Perform the sandboxed open and convert back to std::fs::File
-    let cap_file = dir.open_with(filename, &opts)?;
+/// Offload SHA256 verification of an already-open file descriptor to `spawn_blocking`
+/// so hashing large files never stalls Tokio's `current_thread` executor.
+async fn verify_sha256_fd_async(
+    mut file: std::fs::File,
+    display_path: &Path,
+    expected_hex: &str,
+    quiet: bool,
+) -> Result<std::fs::File> {
+    let path_owned = display_path.to_path_buf();
+    let expected_owned = expected_hex.to_string();
+    tokio::task::spawn_blocking(move || {
+        verify_sha256_fd(&mut file, &path_owned, &expected_owned, quiet)?;
+        Ok(file)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("SHA256 verification task failed: {e}"))?
+}
 
-    Ok(cap_file.into_std())
+/// Offload SHA256 verification of a path (via pinned `Dir::try_clone`) to `spawn_blocking`.
+async fn verify_sha256_file_async(
+    path: &Path,
+    expected_hex: &str,
+    quiet: bool,
+    cache: &mut DirCache,
+) -> Result<()> {
+    let parent = safe_parent(path);
+    let filename = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Path has no filename"))?
+        .to_os_string();
+    let dir = get_cached_dir(cache, parent)
+        .and_then(Dir::try_clone)
+        .map_err(|e| with_exit_code(EXIT_FILE_READ, e))?;
+    let path_owned = path.to_path_buf();
+    let expected_owned = expected_hex.to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut file = open_for_read_in_dir(&dir, &filename).map_err(|e| {
+            with_exit_code(
+                EXIT_FILE_READ,
+                anyhow::Error::from(e).context("Failed to open file for hash verification"),
+            )
+        })?;
+        verify_sha256_fd(&mut file, &path_owned, &expected_owned, quiet)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("SHA256 verification task failed: {e}"))?
 }
 
 /// Verify SHA256 of a file against an expected hex hash.
@@ -5761,6 +6378,146 @@ fn verify_sha256_file(
     Ok(())
 }
 
+/// Open an existing completed temp file safely on a single fd (`O_NOFOLLOW | O_NOCTTY | O_NONBLOCK`),
+/// verify regular-file type and UID ownership on that fd, optionally verify SHA-256 and apply
+/// server timestamps on the same fd, then atomically move it to `output_path` with inode
+/// continuity verification.
+fn finalize_existing_temp_file(
+    temp_path: &Path,
+    output_path: &Path,
+    args: &Args,
+    last_modified: Option<&str>,
+    expected_sha256: Option<&str>,
+    dir_cache: &mut DirCache,
+) -> Result<()> {
+    let parent = safe_parent(temp_path);
+    let filename = temp_path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Path has no filename"))?;
+    let dir = get_cached_dir(dir_cache, parent)?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(not(unix))]
+    if args.server_timestamps {
+        opts.write(true);
+    }
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let mut std_file = dir.open_with(filename, &opts)?.into_std();
+    check_file_after_open(&std_file, temp_path, true, args.insecure_owner)?;
+    if !std_file.metadata()?.file_type().is_file() {
+        bail!("Refusing to finalize non-regular temp file: '{}'", temp_path.display());
+    }
+    #[cfg(unix)]
+    clear_nonblock_flag(&std_file)?;
+
+    let dev_ino = file_dev_ino(&std_file)?;
+
+    if let Some(expected) = expected_sha256 {
+        verify_sha256_fd(&mut std_file, temp_path, expected, args.quiet)?;
+    }
+    if args.server_timestamps
+        && let Some(lm_str) = last_modified
+        && let Some(server_time) = parse_http_date(lm_str)
+        && let Err(e) = set_mtime_on_fd(&std_file, server_time)
+        && args.debug
+    {
+        eprintln!("[DEBUG] futimens on temp file failed: {e}");
+    }
+    drop(std_file);
+
+    perform_atomic_move_checked(
+        temp_path,
+        output_path,
+        args.overwrite,
+        args.quiet,
+        Some(dev_ino),
+        dir_cache,
+    )?;
+    Ok(())
+}
+
+/// Async wrapper offloading fd-bound verification/finalization of a completed temp file
+/// to `spawn_blocking` so hashing does not stall Tokio's `current_thread` executor.
+async fn finalize_existing_temp_file_async(
+    temp_path: &Path,
+    output_path: &Path,
+    args: &Args,
+    last_modified: Option<&str>,
+    expected_sha256: Option<&str>,
+    dir_cache: &mut DirCache,
+) -> Result<()> {
+    let parent = safe_parent(temp_path);
+    let filename = temp_path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Path has no filename"))?
+        .to_os_string();
+    let dir = get_cached_dir(dir_cache, parent)
+        .and_then(Dir::try_clone)
+        .map_err(|e| with_exit_code(EXIT_FILE_READ, e))?;
+
+    let tp = temp_path.to_path_buf();
+    let insecure_owner = args.insecure_owner;
+    let quiet = args.quiet;
+    let debug = args.debug;
+    let server_timestamps = args.server_timestamps;
+    let lm_owned = last_modified.map(str::to_string);
+    let sha_owned = expected_sha256.map(str::to_string);
+
+    let dev_ino = tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(not(unix))]
+        if server_timestamps {
+            opts.write(true);
+        }
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+
+        let mut std_file = dir.open_with(&filename, &opts)?.into_std();
+        check_file_after_open(&std_file, &tp, true, insecure_owner)?;
+        if !std_file.metadata()?.file_type().is_file() {
+            bail!("Refusing to finalize non-regular temp file: '{}'", tp.display());
+        }
+        #[cfg(unix)]
+        clear_nonblock_flag(&std_file)?;
+
+        let dev_ino = file_dev_ino(&std_file)?;
+        if let Some(ref expected) = sha_owned {
+            verify_sha256_fd(&mut std_file, &tp, expected, quiet)?;
+        }
+        if server_timestamps
+            && let Some(ref lm_str) = lm_owned
+            && let Some(server_time) = parse_http_date(lm_str)
+            && let Err(e) = set_mtime_on_fd(&std_file, server_time)
+            && debug
+        {
+            eprintln!("[DEBUG] futimens on temp file failed: {e}");
+        }
+        Ok(dev_ino)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Temp finalization task failed: {e}"))??;
+
+    perform_atomic_move_checked(
+        temp_path,
+        output_path,
+        args.overwrite,
+        args.quiet,
+        Some(dev_ino),
+        dir_cache,
+    )?;
+    Ok(())
+}
+
 /// Represents a single download entry extracted from JSON.
 #[derive(Debug)]
 struct JsonDownloadEntry {
@@ -5773,55 +6530,54 @@ struct JsonDownloadEntry {
 /// Fetch JSON body from a URL, following any GET-stage 3xx redirects through the
 /// shared redirect policy, HSTS, DNS pinning, and credential-scope checks.
 async fn fetch_json_body(
-    client: &Client,
-    url: &Url,
-    mut prefetched_get: Option<Response>,
-    mut redirect_scope: Option<CredentialScope>,
-    mut redirect_count: usize,
+    mut resolved: ResolvedTarget,
     args: &Args,
-    client_cache: &mut HashMap<String, Client>,
-    hsts_db: &mut HstsMap,
-    tls_config: &Option<ClientConfig>,
+    ctx: &mut DownloadContext,
     cred_scope: Option<&CredentialScope>,
-    send_auth: bool,
-    netrc: Option<&netrc::Netrc>,
-    rl_tracker: &mut RateLimitTracker,
 ) -> Result<String> {
-    let mut current_client = client.clone();
-    let mut current_url = url.clone();
-    let mut current_send_auth = send_auth;
+    let mut current_client = resolved.client;
+    let mut current_url = resolved.final_url;
+    let mut prefetched_get = resolved.prefetched_get.take();
+    let mut redirect_scope = resolved.redirect_scope.take();
+    let mut redirect_count = resolved.redirect_count;
+    let mut current_send_auth = resolved.same_host;
 
     let response = loop {
         if let Some(resp) = prefetched_get.take() {
             break resp;
         }
 
-        rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
+        ctx.rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
 
         let request = apply_request_auth(
             apply_http_version(current_client.get(current_url.clone()), args),
             args,
             &current_url,
-            netrc,
+            ctx.netrc.as_deref(),
             current_send_auth,
             false,
         );
 
-        let resp = request.send().await.map_err(|e| {
-            wrap_send_err(
-                is_env_proxy_configured(&current_url, args),
-                e,
-                "Failed to send GET request for JSON",
-            )
-        })?;
+        let resp = send_with_timeout(
+            request,
+            args.timeout,
+            is_env_proxy_configured(&current_url, args),
+            "Failed to send GET request for JSON",
+        )
+        .await?;
         let status = resp.status();
 
         if status.is_redirection() {
-            rl_tracker.record_response(&current_url, &Method::GET, status, resp.headers(), args);
+            ctx.rl_tracker.record_response(
+                &current_url,
+                &Method::GET,
+                status,
+                resp.headers(),
+                args,
+            );
+            ctx.update_hsts(&current_url, resp.headers(), args);
             let location_opt = resp.headers().get(LOCATION).cloned();
-            if resp.content_length().is_some_and(|n| n <= 16 * 1024) {
-                let _ = resp.bytes().await;
-            }
+            drain_small_body(resp, 16 * 1024, args.timeout).await;
             let Some(location) = location_opt else {
                 return Err(PermanentError::RedirectWithoutLocation(status.as_u16()).into());
             };
@@ -5837,8 +6593,9 @@ async fn fetch_json_body(
                 redirect_count,
             )?;
             redirect_count += 1;
-            try_hsts_upgrade(&mut next_url, hsts_db, args)?;
-            validate_url(&next_url, args.insecure)?;
+            ctx.try_hsts_upgrade(&mut next_url, args)?;
+            validate_url(&next_url, args.allow_http, args.debug_secrets)?;
+            ctx.enforce_hsts_tls_policy(&next_url, args)?;
             if args.http3 && next_url.scheme() != "https" {
                 return Err(PermanentError::InvalidArguments(
                     "--http3 requires an https:// URL".to_string(),
@@ -5849,22 +6606,36 @@ async fn fetch_json_body(
                 scope.ratchet_https(&next_url);
             }
             if args.verbose {
-                eprintln!("   Redirecting GET to: {next_url}");
+                eprintln!(
+                    "   Redirecting GET to: {}",
+                    terminal_safe(&redact_url(&next_url, args.debug_secrets))
+                );
             }
-            current_client =
-                get_or_build_client_for_url(&next_url, args, client_cache, tls_config).await?;
+            current_client = get_or_build_client_for_url(
+                &next_url,
+                args,
+                &ctx.client_cache,
+                ctx.tls_config.as_deref(),
+            )
+            .await?;
             current_send_auth = cred_scope.is_some_and(|scope| scope.allows(&next_url));
             current_url = next_url;
             continue;
         }
 
         if !status.is_success() {
-            return Err(
-                handle_error_response(resp, &current_url, &Method::GET, args, rl_tracker).await
-            );
+            return Err(handle_error_response(
+                resp,
+                &current_url,
+                &Method::GET,
+                args,
+                &mut ctx.rl_tracker,
+            )
+            .await);
         }
 
-        rl_tracker.record_response(&current_url, &Method::GET, status, resp.headers(), args);
+        ctx.rl_tracker.record_response(&current_url, &Method::GET, status, resp.headers(), args);
+        ctx.update_hsts(&current_url, resp.headers(), args);
         break resp;
     };
 
@@ -5883,80 +6654,116 @@ async fn fetch_json_body(
         return Err(PermanentError::FileSizeExceedsLimit {
             size: len,
             max: limit,
-            url: current_url.to_string(),
+            url: redact_url(&current_url, args.debug_secrets).into_owned(),
         }
         .into());
     }
 
     let mut body_bytes: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("Failed to read JSON response body")?;
-        if body_bytes.len() as u64 + chunk.len() as u64 > limit {
-            return Err(PermanentError::DownloadExceedsLimit { max: limit }.into());
+    let sleep_timer = tokio::time::sleep(Duration::from_secs(args.timeout));
+    tokio::pin!(sleep_timer);
+    let slow_drip_rule = args.min_speed;
+    let slow_drip_timer =
+        tokio::time::sleep(slow_drip_rule.map_or(Duration::from_secs(1), |r| r.window));
+    tokio::pin!(slow_drip_timer);
+    let mut window_bytes: u64 = 0;
+
+    loop {
+        let chunk_opt = tokio::select! {
+            biased;
+            () = &mut sleep_timer => {
+                return Err(ReadTimeout::Stalled { secs: args.timeout }.into());
+            },
+            () = &mut slow_drip_timer, if slow_drip_rule.is_some() => {
+                let rule = slow_drip_rule.expect("slow_drip_rule checked by select guard");
+                return Err(ReadTimeout::SlowDrip {
+                    received: window_bytes,
+                    required: rule.min_bytes,
+                    window: rule.window,
+                }
+                .into());
+            },
+            res = stream.next() => res,
+        };
+
+        match chunk_opt {
+            Some(Ok(chunk)) => {
+                let chunk_len = chunk.len() as u64;
+                if (body_bytes.len() as u64).saturating_add(chunk_len) > limit {
+                    return Err(PermanentError::DownloadExceedsLimit { max: limit }.into());
+                }
+                body_bytes.extend_from_slice(&chunk);
+
+                let now = Instant::now();
+                sleep_timer
+                    .as_mut()
+                    .reset(checked_deadline(now, Duration::from_secs(args.timeout)));
+                if let Some(rule) = slow_drip_rule {
+                    window_bytes = window_bytes.saturating_add(chunk_len);
+                    if window_bytes >= rule.min_bytes {
+                        window_bytes = 0;
+                        slow_drip_timer.as_mut().reset(checked_deadline(now, rule.window));
+                    }
+                }
+            },
+            Some(Err(e)) => {
+                return Err(anyhow::Error::from(e).context("Failed to read JSON response body"));
+            },
+            None => break,
         }
-        body_bytes.extend_from_slice(&chunk);
     }
 
     let body = String::from_utf8(body_bytes).map_err(|e| {
-        PermanentError::JsonParseError(format!("Response body is not valid UTF-8 ({e})"))
+        PermanentError::json_parse(
+            format!("Response body is not valid UTF-8 ({e})"),
+            Some(Box::new(e)),
+        )
     })?;
     Ok(body)
 }
 
 /// Process JSON mode: parse JSON, extract entries, download each, optionally verify hashes.
 async fn process_json_downloads(
-    client: &Client,
-    json_url: &Url,
-    prefetched_get: Option<Response>,
-    redirect_scope: Option<CredentialScope>,
-    redirect_count: usize,
-    args: &Args,
-    client_cache: &mut HashMap<String, Client>,
-    hsts_db: &mut HstsMap,
-    used_filenames: &mut HashMap<PathBuf, u32>,
-    dir_cache: &mut DirCache,
-    tls_config: &Arc<Option<ClientConfig>>,
+    resolved: ResolvedTarget,
+    args: &Arc<Args>,
+    ctx: &mut DownloadContext,
     cred_scope: Option<&CredentialScope>,
-    netrc: Option<&Arc<netrc::Netrc>>,
-    send_auth: bool,
-    rl_tracker: &mut RateLimitTracker,
 ) -> Result<()> {
     let json_url_field = args.json_url_field.as_ref().expect("--json-url-field required");
 
     if args.verbose {
-        eprintln!("Fetching JSON from: {json_url}");
+        eprintln!(
+            "Fetching JSON from: {}",
+            terminal_safe(&redact_url(&resolved.final_url, args.debug_secrets))
+        );
     }
-    let body = fetch_json_body(
-        client,
-        json_url,
-        prefetched_get,
-        redirect_scope,
-        redirect_count,
-        args,
-        client_cache,
-        hsts_db,
-        tls_config,
-        cred_scope,
-        send_auth,
-        netrc.map(std::ops::Deref::deref),
-        rl_tracker,
-    )
-    .await?;
+    let body = fetch_json_body(resolved, args, ctx, cred_scope).await?;
 
     if args.debug {
         eprintln!("[DEBUG] JSON response body length: {} bytes", body.len());
     }
 
-    let json_value: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| PermanentError::JsonParseError(e.to_string()))?;
+    let json_value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| PermanentError::json_parse(e.to_string(), Some(Box::new(e))))?;
     drop(body);
 
     let urls = json_path_extract(&json_value, json_url_field)?;
+    if urls.len() > MAX_JSON_ENTRIES {
+        return Err(PermanentError::InvalidArguments(format!(
+            "JSON manifest extracted {} entries, exceeding safety limit of {MAX_JSON_ENTRIES}",
+            urls.len()
+        ))
+        .into());
+    }
     if args.debug {
         eprintln!("[DEBUG] Extracted {} URL(s) from JSON path '{}':", urls.len(), json_url_field);
         for (i, u) in urls.iter().enumerate() {
-            eprintln!("[DEBUG]   [{}] {}", i, terminal_safe(u));
+            eprintln!(
+                "[DEBUG]   [{}] {}",
+                i,
+                terminal_safe(&redact_url_str(u, args.debug_secrets))
+            );
         }
     }
 
@@ -6033,13 +6840,16 @@ async fn process_json_downloads(
 
     drop(json_value);
 
-    let mut entries: Vec<JsonDownloadEntry> = Vec::new();
-    for (i, url_str) in urls.iter().enumerate() {
+    let mut names_iter = names.map(IntoIterator::into_iter);
+    let mut hashes_iter = hashes.map(IntoIterator::into_iter);
+    let mut sizes_iter = sizes.map(IntoIterator::into_iter);
+    let mut entries: Vec<JsonDownloadEntry> = Vec::with_capacity(urls.len());
+    for url_str in urls {
         entries.push(JsonDownloadEntry {
-            url: url_str.clone(),
-            name: names.as_ref().map(|n| n[i].clone()),
-            hash: hashes.as_ref().map(|h| h[i].clone()),
-            size: sizes.as_ref().and_then(|s| s[i]),
+            url: url_str,
+            name: names_iter.as_mut().and_then(Iterator::next),
+            hash: hashes_iter.as_mut().and_then(Iterator::next),
+            size: sizes_iter.as_mut().and_then(Iterator::next).flatten(),
         });
     }
 
@@ -6083,7 +6893,7 @@ async fn process_json_downloads(
                 "  [{}] {} ({})",
                 i + 1,
                 terminal_safe(display_name),
-                terminal_safe(&entry.url)
+                terminal_safe(&redact_url_str(&entry.url, args.debug_secrets))
             );
             if let Some(s) = entry.size {
                 eprintln!("      size: {} ({} bytes)", HumanBytes(s), s);
@@ -6100,23 +6910,19 @@ async fn process_json_downloads(
     let mut jobs: Vec<DownloadJob> = Vec::with_capacity(total);
 
     for entry in &entries {
+        let display_url = redact_url_str(&entry.url, args.debug_secrets);
         let url = match Url::parse(&entry.url) {
             Ok(u) => u,
             Err(e) => {
                 let _ = first_exit_code.get_or_insert(EXIT_CLI_OR_CONFIG);
-                eprintln!("Error parsing URL '{}': {}", terminal_safe(&entry.url), e);
+                eprintln!("Error parsing URL '{}': {}", terminal_safe(&display_url), e);
                 failed_count += 1;
                 continue;
             },
         };
 
-        let mut entry_args = args.clone();
-        entry_args.json_parse = false;
-        if let Some(ref name) = entry.name
-            && !name.is_empty()
-        {
-            entry_args.output = Some(sanitize_filename(name));
-        }
+        let output_override =
+            entry.name.as_deref().filter(|name| !name.is_empty()).map(sanitize_filename);
 
         let parsed_sha256: Option<String> = if args.json_verify_hash {
             let digest_opt = entry.hash.as_deref().filter(|s| !s.is_empty());
@@ -6136,7 +6942,7 @@ async fn process_json_downloads(
                         eprintln!(
                             "Failed: {}",
                             PermanentError::JsonHashInvalidFormat {
-                                url: entry.url.clone(),
+                                url: display_url.into_owned(),
                                 digest: digest_str.to_string(),
                             }
                         );
@@ -6149,7 +6955,7 @@ async fn process_json_downloads(
                     eprintln!(
                         "Failed: {}",
                         PermanentError::JsonHashInvalidFormat {
-                            url: entry.url.clone(),
+                            url: display_url.into_owned(),
                             digest: digest_str.to_string(),
                         }
                     );
@@ -6158,7 +6964,7 @@ async fn process_json_downloads(
                 }
             } else {
                 let _ = first_exit_code.get_or_insert(EXIT_CHECKSUM);
-                eprintln!("Failed: {}", PermanentError::JsonHashMissing(entry.url.clone()));
+                eprintln!("Failed: {}", PermanentError::JsonHashMissing(display_url.into_owned()));
                 failed_count += 1;
                 continue;
             }
@@ -6168,7 +6974,8 @@ async fn process_json_downloads(
 
         jobs.push(DownloadJob {
             url,
-            args: entry_args,
+            args: Arc::clone(args),
+            output_override,
             expected_size_override: entry.size,
             expected_sha256: parsed_sha256,
             cred_scope: cred_scope.cloned(),
@@ -6176,18 +6983,9 @@ async fn process_json_downloads(
     }
 
     if args.max_concurrent > 1 && jobs.len() > 1 {
-        let (failed, batch_code) = run_batch_parallel(
-            jobs,
-            args.max_concurrent,
-            args.max_concurrent_per_domain,
-            client_cache,
-            hsts_db,
-            used_filenames,
-            tls_config,
-            netrc,
-            rl_tracker,
-        )
-        .await;
+        let (failed, batch_code) =
+            run_batch_parallel(jobs, args.max_concurrent, args.max_concurrent_per_domain, ctx)
+                .await;
         if failed > 0 {
             if let Some(code) = batch_code {
                 let _ = first_exit_code.get_or_insert(code);
@@ -6198,27 +6996,17 @@ async fn process_json_downloads(
         for job in &jobs {
             if !args.quiet {
                 eprintln!();
-                eprintln!("Starting download: {}", job.url);
+                eprintln!(
+                    "Starting download: {}",
+                    terminal_safe(&redact_url(&job.url, args.debug_secrets))
+                );
             }
-            if let Err(e) = download_one_with_retries(
-                &job.url,
-                &job.args,
-                job.expected_size_override,
-                job.expected_sha256.as_deref(),
-                client_cache,
-                hsts_db,
-                used_filenames,
-                None,
-                dir_cache,
-                tls_config,
-                job.cred_scope.as_ref(),
-                netrc.map(std::ops::Deref::deref),
-                rl_tracker,
-            )
-            .await
-            {
+            if let Err(e) = download_one_with_retries(job, ctx).await {
                 let _ = first_exit_code.get_or_insert_with(|| classify_exit_code(&e));
-                eprintln!("Failed to download {}: {e:#}", job.url);
+                eprintln!(
+                    "Failed to download {}: {e:#}",
+                    terminal_safe(&redact_url(&job.url, args.debug_secrets))
+                );
                 failed_count += 1;
             }
         }
@@ -6233,36 +7021,39 @@ async fn process_json_downloads(
     }
 }
 
-/// Open a temp file for writing (with resume support).
+/// Open a temp file for writing (with resume support) inside an already-opened directory handle.
 /// Sandboxed across all OSes using cap-std.
-fn open_temp_file_safely(
+fn open_temp_file_safely_in_dir(
+    dir: &Dir,
     path: &Path,
     args: &Args,
     start_byte: u64,
     force_truncate: bool,
-    cache: &mut DirCache,
+    need_read: bool,
 ) -> Result<std::fs::File> {
-    let parent = safe_parent(path);
+    const MAX_ATTEMPTS: u32 = 3;
     let filename = path.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "Path has no filename")
     })?;
-
-    let dir = get_cached_dir(cache, parent)?;
 
     let is_append = start_byte > 0 && !force_truncate;
 
     let mut opts = OpenOptions::new();
     opts.write(true);
+    if need_read {
+        opts.read(true);
+    }
 
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        let custom_flags = libc::O_NOCTTY | libc::O_NOFOLLOW;
+        let mut custom_flags = libc::O_NOCTTY | libc::O_NOFOLLOW;
+        if is_append {
+            custom_flags |= libc::O_NONBLOCK;
+        }
         opts.custom_flags(custom_flags);
 
-        if let Some(ref mode_str) = args.filemode
-            && let Ok(m) = u32::from_str_radix(mode_str, 8)
-        {
+        if let Some(m) = args.filemode {
             opts.mode(m);
         }
     }
@@ -6278,6 +7069,8 @@ fn open_temp_file_safely(
         if !std_file.metadata()?.file_type().is_file() {
             bail!("Refusing to resume non-regular temp file: '{}'", path.display());
         }
+        #[cfg(unix)]
+        clear_nonblock_flag(&std_file)?;
         return Ok(std_file);
     }
 
@@ -6286,13 +7079,13 @@ fn open_temp_file_safely(
     let mut excl_opts = opts;
     excl_opts.create_new(true);
 
-    const MAX_ATTEMPTS: u32 = 3;
     for attempt in 0..MAX_ATTEMPTS {
         match dir.open_with(filename, &excl_opts) {
             Ok(cap_file) => return Ok(cap_file.into_std()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Something already sits at the temp path. Inspect it without
-                // following symlinks: only a stale regular file may be unlinked.
+                // following symlinks: only a stale regular file owned by this user
+                // (unless --insecure-owner) may be unlinked.
                 match dir.symlink_metadata(filename) {
                     Ok(meta) => {
                         let ft = meta.file_type();
@@ -6317,6 +7110,17 @@ fn open_temp_file_safely(
                                     Err(PermanentError::CharDeviceNotAllowed(path.to_path_buf())
                                         .into())
                                 };
+                            }
+                            if !args.insecure_owner {
+                                let process_uid = rustix::process::getuid().as_raw();
+                                if meta.uid() != process_uid {
+                                    return Err(PermanentError::FileOwnerMismatch {
+                                        path: path.to_path_buf(),
+                                        expected_uid: process_uid,
+                                        actual_uid: meta.uid(),
+                                    }
+                                    .into());
+                                }
                             }
                         }
                         if !ft.is_file() {
@@ -6348,54 +7152,89 @@ fn open_temp_file_safely(
         }
     }
 
-    unreachable!("open_temp_file_safely: retry loop exited without returning")
+    unreachable!("open_temp_file_safely_in_dir: retry loop exited without returning")
 }
 
-/// Remove a temp file through the pinned directory handle.
+#[cfg(test)]
+fn open_temp_file_safely(
+    path: &Path,
+    args: &Args,
+    start_byte: u64,
+    force_truncate: bool,
+    cache: &mut DirCache,
+) -> Result<std::fs::File> {
+    let parent = safe_parent(path);
+    let dir = get_cached_dir(cache, parent)?.try_clone()?;
+    open_temp_file_safely_in_dir(&dir, path, args, start_byte, force_truncate, false)
+}
+
+/// Remove a temp file through the pinned directory handle, surfacing non-ENOENT failures.
 fn remove_temp_via_cache(path: &Path, cache: &mut DirCache) {
-    if let Some(name) = path.file_name()
-        && let Ok(dir) = get_cached_dir(cache, safe_parent(path))
-    {
-        let _ = dir.remove_file(name);
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    match get_cached_dir(cache, safe_parent(path)) {
+        Ok(dir) => match dir.remove_file(name) {
+            Ok(()) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => {
+                eprintln!("Warning: failed to remove temporary file '{}': {e}", path.display());
+            },
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => {
+            eprintln!(
+                "Warning: failed to open parent directory to remove temporary file '{}': {e}",
+                path.display()
+            );
+        },
     }
 }
 
+/// Per-transfer file parameters passed to `download_to_temp` and `download_direct`.
+struct TransferPlan<'a> {
+    start_byte: u64,
+    remaining_bytes: Option<u64>,
+    force_truncate: bool,
+    allow_overwrite: bool,
+    allow_resume: bool,
+    expected_sha256: Option<&'a str>,
+    server_mtime: Option<SystemTime>,
+}
+
 async fn download_file(
-    client: &Client,
-    url: &Url,
-    mut prefetched_get: Option<Response>,
-    args: &Args,
-    mut expected_length: Option<u64>,
-    content_disposition: Option<&str>,
-    head_last_modified: Option<&str>,
-    head_etag: Option<&str>,
-    head_failed: bool,
-    mut redirect_scope: Option<CredentialScope>,
-    mut redirect_count: usize,
-    expected_etag: &mut Option<String>,
-    client_cache: &mut HashMap<String, Client>,
-    hsts_db: &mut HstsMap,
-    tls_config: &Option<ClientConfig>,
+    mut resolved: ResolvedTarget,
+    args: &Arc<Args>,
+    overrides: DownloadOverrides<'_>,
+    state: &mut DownloadAttemptState,
+    ctx: &mut DownloadContext,
     cred_scope: Option<&CredentialScope>,
-    used_filenames: &mut HashMap<PathBuf, u32>,
-    shared_used_filenames: Option<&std::sync::Mutex<HashMap<PathBuf, u32>>>,
-    expected_sha256: Option<&str>,
-    dir_cache: &mut DirCache,
-    resolved_output: &mut Option<PinnedOutput>,
-    dest_touched: &mut bool,
-    send_auth: bool,
-    netrc: Option<&netrc::Netrc>,
-    rl_tracker: &mut RateLimitTracker,
 ) -> Result<()> {
-    let output_pinned = resolved_output.is_some();
-    let mut current_client = client.clone();
-    let mut current_url = url.clone();
-    let mut current_send_auth = send_auth;
+    let output_pinned = state.resolved_output.is_some();
+    let mut current_client = resolved.client;
+    let mut current_url = resolved.final_url;
+    let mut prefetched_get = resolved.prefetched_get.take();
+    let mut expected_length = resolved.content_length.or(overrides.expected_size_override);
+    let content_disposition = resolved.content_disposition.take();
+    let head_last_modified = resolved.last_modified.take();
+    let head_etag = resolved.etag.take();
+    let head_failed = resolved.head_failed;
+    let mut redirect_scope = resolved.redirect_scope.take();
+    let mut redirect_count = resolved.redirect_count;
+    let mut current_send_auth = resolved.same_host;
 
-    let determined = determine_filename(args, &current_url, content_disposition);
-    let is_stdout = args.output.as_deref() == Some("-");
+    let effective_output = overrides.output_override.or(args.output.as_deref());
+    let effective_resume = args.resume || overrides.force_resume;
 
-    let mut output_path = if let Some(ref output) = args.output {
+    let determined = determine_filename(
+        args,
+        overrides.output_override,
+        &current_url,
+        content_disposition.as_deref(),
+    );
+    let is_stdout = effective_output == Some("-");
+
+    let mut output_path = if let Some(output) = effective_output {
         PathBuf::from(output)
     } else {
         PathBuf::from(&determined)
@@ -6438,7 +7277,7 @@ async fn download_file(
     // the URL fallback across concurrent downloads.
     let mut deferred_local_eval = !is_stdout
         && head_failed
-        && args.output.is_none()
+        && effective_output.is_none()
         && content_disposition.is_none()
         && !output_pinned;
 
@@ -6446,28 +7285,25 @@ async fn download_file(
     let mut prev_used_counter: Option<u32> = None;
     let mut pending_pin: Option<PinnedOutput> = None;
     if !is_stdout && !deferred_local_eval {
-        if let Some(pinned) = resolved_output.as_ref() {
+        if let Some(pinned) = state.resolved_output.as_ref() {
             output_path = pinned.output_path.clone();
             if let Some(fname) = output_path.file_name().and_then(|s| s.to_str()) {
                 final_filename = fname.to_string();
             }
-            used_filenames.insert(pinned.canonical_key.clone(), pinned.next_counter);
+            ctx.used_filenames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(pinned.canonical_key.clone(), pinned.next_counter);
             initial_canonical_key = Some(pinned.canonical_key.clone());
         } else {
             let unnumbered_output_path = output_path.clone();
-            let (resolved_path, was_renamed, next_counter) = if let Some(shared) =
-                shared_used_filenames
-            {
-                let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let (resolved_path, was_renamed, next_counter) = {
+                let mut map =
+                    ctx.used_filenames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 prev_used_counter = map.get(&unnumbered_output_path).copied();
-                let (rp, wr) = resolve_unique_output_path(&output_path, args, &mut map, dir_cache)?;
-                let nc = *map.get(&unnumbered_output_path).unwrap_or(&1);
-                (rp, wr, nc)
-            } else {
-                prev_used_counter = used_filenames.get(&unnumbered_output_path).copied();
                 let (rp, wr) =
-                    resolve_unique_output_path(&output_path, args, used_filenames, dir_cache)?;
-                let nc = *used_filenames.get(&unnumbered_output_path).unwrap_or(&1);
+                    resolve_unique_output_path(&output_path, args, &mut map, &mut ctx.dir_cache)?;
+                let nc = *map.get(&unnumbered_output_path).unwrap_or(&1);
                 (rp, wr, nc)
             };
             if was_renamed && !args.quiet {
@@ -6486,11 +7322,11 @@ async fn download_file(
                 canonical_key: unnumbered_output_path.clone(),
                 next_counter,
             };
-            // Pin immediately only when the filename is explicitly fixed (-O) or already
-            // confirmed by HEAD Content-Disposition; otherwise hold as pending until GET
-            // completes so retries never drop a GET-only Content-Disposition filename.
-            if args.output.is_some() || content_disposition.is_some() {
-                *resolved_output = Some(pin);
+            // Pin immediately only when the filename is explicitly fixed (-O/JSON name) or
+            // already confirmed by HEAD Content-Disposition; otherwise hold as pending until
+            // GET completes so retries honor GET-only Content-Disposition filenames.
+            if effective_output.is_some() || content_disposition.is_some() {
+                state.resolved_output = Some(pin);
             } else {
                 pending_pin = Some(pin);
             }
@@ -6498,13 +7334,13 @@ async fn download_file(
         }
     }
 
-    let force_temp_for_verify = expected_sha256.is_some();
+    let force_temp_for_verify = overrides.expected_sha256.is_some();
 
     let mut output_info = if is_stdout || deferred_local_eval {
         None
     } else {
-        check_path_before_open(&output_path, dir_cache)?;
-        stat_file_via_cache(&output_path, dir_cache)?
+        check_path_before_open(&output_path, &mut ctx.dir_cache)?;
+        stat_file_via_cache(&output_path, &mut ctx.dir_cache)?
     };
 
     let mut temp_path = if (args.temp || force_temp_for_verify) && !is_stdout {
@@ -6515,6 +7351,7 @@ async fn download_file(
             parent,
             args.tempnamelen,
             args.debug,
+            args.debug_secrets,
         ))
     } else {
         None
@@ -6523,7 +7360,7 @@ async fn download_file(
     let mut temp_info = if deferred_local_eval {
         None
     } else if let Some(ref tp) = temp_path {
-        stat_file_via_cache(tp, dir_cache)?
+        stat_file_via_cache(tp, &mut ctx.dir_cache)?
     } else {
         None
     };
@@ -6537,10 +7374,13 @@ async fn download_file(
             output_info.as_ref(),
             temp_info.as_ref(),
             args,
-            expected_length,
-            head_last_modified,
-            expected_sha256,
-            dir_cache,
+            TargetEvalMeta {
+                expected_length,
+                last_modified: head_last_modified.as_deref(),
+                expected_sha256: overrides.expected_sha256,
+                force_resume: overrides.force_resume,
+            },
+            &mut ctx.dir_cache,
         )? {
             LocalTargetAction::AlreadyComplete => return Ok(()),
             LocalTargetAction::Proceed { start_byte: sb, force_truncate: ft } => {
@@ -6550,21 +7390,19 @@ async fn download_file(
         }
     }
 
-    if *dest_touched && etag_changed(expected_etag.as_deref(), head_etag) {
+    if state.dest_touched && etag_changed(state.expected_etag.as_deref(), head_etag.as_deref()) {
         if !args.quiet {
             eprintln!(
                 "Remote file changed mid-download (ETag changed: '{}' -> '{}'), restarting from byte 0.",
-                terminal_safe(expected_etag.as_deref().unwrap_or("")),
-                terminal_safe(head_etag.unwrap_or(""))
+                terminal_safe(state.expected_etag.as_deref().unwrap_or("")),
+                terminal_safe(head_etag.as_deref().unwrap_or(""))
             );
         }
         start_byte = 0;
         force_truncate = true;
-        *expected_etag = head_etag.map(std::string::ToString::to_string);
-    } else if expected_etag.is_none()
-        && let Some(et) = head_etag
-    {
-        *expected_etag = Some(et.to_string());
+        state.expected_etag = head_etag;
+    } else if state.expected_etag.is_none() && head_etag.is_some() {
+        state.expected_etag = head_etag;
     }
 
     let response;
@@ -6605,12 +7443,12 @@ async fn download_file(
             prefetched
         } else {
             prefetched_get = None;
-            rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
+            ctx.rl_tracker.wait_before_request(&current_url, &Method::GET, args).await;
 
             let mut request = apply_http_version(current_client.get(current_url.clone()), args);
             if range_sent {
                 request = request.header(RANGE, format!("bytes={start_byte}-"));
-                if let Some(etag) = expected_etag.as_deref()
+                if let Some(etag) = state.expected_etag.as_deref()
                     && is_strong_etag(etag)
                 {
                     request = request.header(IF_RANGE, etag);
@@ -6629,16 +7467,22 @@ async fn download_file(
                 ims_sent = true;
             }
 
-            let request =
-                apply_request_auth(request, args, &current_url, netrc, current_send_auth, false);
+            let request = apply_request_auth(
+                request,
+                args,
+                &current_url,
+                ctx.netrc.as_deref(),
+                current_send_auth,
+                false,
+            );
 
-            request.send().await.map_err(|e| {
-                wrap_send_err(
-                    is_env_proxy_configured(&current_url, args),
-                    e,
-                    "Failed to send GET request",
-                )
-            })?
+            send_with_timeout(
+                request,
+                args.timeout,
+                is_env_proxy_configured(&current_url, args),
+                "Failed to send GET request",
+            )
+            .await?
         };
 
         let status = current_response.status();
@@ -6646,13 +7490,14 @@ async fn download_file(
         // Handle 304 Not Modified: if size mismatches, loop back with force_no_ims = true
         // so the full GET runs through the normal loop body (including Content-Disposition checks!).
         if status == StatusCode::NOT_MODIFIED {
-            rl_tracker.record_response(
+            ctx.rl_tracker.record_response(
                 &current_url,
                 &Method::GET,
                 status,
                 current_response.headers(),
                 args,
             );
+            ctx.update_hsts(&current_url, current_response.headers(), args);
             let local_size = output_info.as_ref().map_or(0, |i| i.size);
             let resp_304_cl = current_response
                 .headers()
@@ -6684,24 +7529,24 @@ async fn download_file(
                     output_path.display()
                 );
             }
-            if let Some(expected) = expected_sha256 {
-                verify_sha256_file(&output_path, expected, args.quiet, dir_cache)?;
+            if let Some(expected) = overrides.expected_sha256 {
+                verify_sha256_file_async(&output_path, expected, args.quiet, &mut ctx.dir_cache)
+                    .await?;
             }
             return Ok(());
         }
 
         if status.is_redirection() {
-            rl_tracker.record_response(
+            ctx.rl_tracker.record_response(
                 &current_url,
                 &Method::GET,
                 status,
                 current_response.headers(),
                 args,
             );
+            ctx.update_hsts(&current_url, current_response.headers(), args);
             let location_opt = current_response.headers().get(LOCATION).cloned();
-            if current_response.content_length().is_some_and(|n| n <= 16 * 1024) {
-                let _ = current_response.bytes().await;
-            }
+            drain_small_body(current_response, 16 * 1024, args.timeout).await;
             let Some(location) = location_opt else {
                 return Err(PermanentError::RedirectWithoutLocation(status.as_u16()).into());
             };
@@ -6717,8 +7562,9 @@ async fn download_file(
                 redirect_count,
             )?;
             redirect_count += 1;
-            try_hsts_upgrade(&mut next_url, hsts_db, args)?;
-            validate_url(&next_url, args.insecure)?;
+            ctx.try_hsts_upgrade(&mut next_url, args)?;
+            validate_url(&next_url, args.allow_http, args.debug_secrets)?;
+            ctx.enforce_hsts_tls_policy(&next_url, args)?;
             if args.http3 && next_url.scheme() != "https" {
                 return Err(PermanentError::InvalidArguments(
                     "--http3 requires an https:// URL".to_string(),
@@ -6729,23 +7575,32 @@ async fn download_file(
                 scope.ratchet_https(&next_url);
             }
             if args.verbose {
-                eprintln!("   Redirecting GET to: {next_url}");
+                eprintln!(
+                    "   Redirecting GET to: {}",
+                    terminal_safe(&redact_url(&next_url, args.debug_secrets))
+                );
             }
-            current_client =
-                get_or_build_client_for_url(&next_url, args, client_cache, tls_config).await?;
+            current_client = get_or_build_client_for_url(
+                &next_url,
+                args,
+                &ctx.client_cache,
+                ctx.tls_config.as_deref(),
+            )
+            .await?;
             current_send_auth = cred_scope.is_some_and(|scope| scope.allows(&next_url));
             current_url = next_url;
             continue;
         }
 
         if status == StatusCode::RANGE_NOT_SATISFIABLE && range_sent {
-            rl_tracker.record_response(
+            ctx.rl_tracker.record_response(
                 &current_url,
                 &Method::GET,
                 status,
                 current_response.headers(),
                 args,
             );
+            ctx.update_hsts(&current_url, current_response.headers(), args);
             if !args.quiet {
                 eprintln!("File already fully downloaded.");
             }
@@ -6753,22 +7608,30 @@ async fn download_file(
                 .headers()
                 .get(LAST_MODIFIED)
                 .and_then(|v| v.to_str().ok())
-                .or(head_last_modified);
+                .or(head_last_modified.as_deref());
             if let (Some(tp), Some(t_info)) = (temp_path.as_ref(), temp_info.as_ref()) {
                 verify_temp_file_owner(tp, t_info, args.insecure_owner)?;
-                if let Some(expected) = expected_sha256 {
-                    verify_sha256_file(tp, expected, args.quiet, dir_cache)?;
-                }
-                if args.server_timestamps {
-                    apply_server_timestamp(tp, lm_416, args.debug, dir_cache);
-                }
-                perform_atomic_move(tp, &output_path, args, dir_cache)?;
+                finalize_existing_temp_file_async(
+                    tp,
+                    &output_path,
+                    args,
+                    lm_416,
+                    overrides.expected_sha256,
+                    &mut ctx.dir_cache,
+                )
+                .await?;
             } else {
-                if let Some(expected) = expected_sha256 {
-                    verify_sha256_file(&output_path, expected, args.quiet, dir_cache)?;
+                if let Some(expected) = overrides.expected_sha256 {
+                    verify_sha256_file_async(
+                        &output_path,
+                        expected,
+                        args.quiet,
+                        &mut ctx.dir_cache,
+                    )
+                    .await?;
                 }
                 if args.server_timestamps {
-                    apply_server_timestamp(&output_path, lm_416, args.debug, dir_cache);
+                    apply_server_timestamp(&output_path, lm_416, args.debug, &mut ctx.dir_cache);
                 }
             }
             return Ok(());
@@ -6776,7 +7639,7 @@ async fn download_file(
 
         if status.is_client_error() || status.is_server_error() {
             if args.content_on_error && !range_sent {
-                rl_tracker.record_response(
+                ctx.rl_tracker.record_response(
                     &current_url,
                     &Method::GET,
                     status,
@@ -6789,14 +7652,16 @@ async fn download_file(
                     );
                 }
             } else {
-                // Release reserved key in parallel mode before returning an error so
-                // retries or sibling jobs are not blocked by an uncommitted URL fallback.
-                if !*dest_touched
-                    && resolved_output.is_none()
-                    && let Some(shared) = shared_used_filenames
+                // Release reserved filename key before returning an error so retries or
+                // sibling jobs are not blocked by an uncommitted URL fallback.
+                if !state.dest_touched
+                    && state.resolved_output.is_none()
                     && let Some(old_key) = initial_canonical_key.take()
                 {
-                    let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut map = ctx
+                        .used_filenames
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(prev_count) = prev_used_counter {
                         map.insert(old_key, prev_count);
                     } else {
@@ -6808,18 +7673,19 @@ async fn download_file(
                     &current_url,
                     &Method::GET,
                     args,
-                    rl_tracker,
+                    &mut ctx.rl_tracker,
                 )
                 .await);
             }
         } else {
-            rl_tracker.record_response(
+            ctx.rl_tracker.record_response(
                 &current_url,
                 &Method::GET,
                 status,
                 current_response.headers(),
                 args,
             );
+            ctx.update_hsts(&current_url, current_response.headers(), args);
         }
 
         // In -N mode without resume (or when non-206 200 OK is returned), replace from byte 0
@@ -6846,37 +7712,42 @@ async fn download_file(
 
         if range_sent
             && status == StatusCode::PARTIAL_CONTENT
-            && etag_changed(expected_etag.as_deref(), get_etag.as_deref())
+            && etag_changed(state.expected_etag.as_deref(), get_etag.as_deref())
         {
             if cd_redirect_count >= MAX_REDIRECTS {
-                return Err(PermanentError::RemoteFileChanged(current_url.to_string()).into());
+                return Err(PermanentError::RemoteFileChanged(
+                    redact_url(&current_url, args.debug_secrets).into_owned(),
+                )
+                .into());
             }
             cd_redirect_count += 1;
             if !args.quiet {
                 eprintln!(
                     "Remote file changed mid-download (ETag changed: '{}' -> '{}'), restarting from byte 0.",
-                    terminal_safe(expected_etag.as_deref().unwrap_or("")),
+                    terminal_safe(state.expected_etag.as_deref().unwrap_or("")),
                     terminal_safe(get_etag.as_deref().unwrap_or(""))
                 );
             }
-            *expected_etag = get_etag;
+            state.expected_etag = get_etag;
             start_byte = 0;
             force_truncate = true;
             continue;
         }
 
         if status == StatusCode::OK {
-            if *dest_touched && etag_changed(expected_etag.as_deref(), get_etag.as_deref()) {
+            if state.dest_touched
+                && etag_changed(state.expected_etag.as_deref(), get_etag.as_deref())
+            {
                 force_truncate = true;
             }
             if get_etag.is_some() {
-                *expected_etag = get_etag;
+                state.expected_etag = get_etag;
             }
-        } else if expected_etag.is_none() && get_etag.is_some() {
-            *expected_etag = get_etag;
+        } else if state.expected_etag.is_none() && get_etag.is_some() {
+            state.expected_etag = get_etag;
         }
 
-        if args.resume && start_byte > 0 {
+        if effective_resume && start_byte > 0 {
             if status == StatusCode::PARTIAL_CONTENT {
                 if let Some(content_range) = current_response.headers().get(CONTENT_RANGE)
                     && let Ok(range_str) = content_range.to_str()
@@ -6910,7 +7781,7 @@ async fn download_file(
             return Err(PermanentError::FileSizeExceedsLimit {
                 size: start_byte.saturating_add(rem),
                 max,
-                url: current_url.to_string(),
+                url: redact_url(&current_url, args.debug_secrets).into_owned(),
             }
             .into());
         }
@@ -6929,10 +7800,10 @@ async fn download_file(
         } else {
             expected_length
         };
-        let effective_lm = get_last_modified.as_deref().or(head_last_modified);
+        let effective_lm = get_last_modified.as_deref().or(head_last_modified.as_deref());
 
         let mut cd_renamed = false;
-        if args.output.is_none() && !is_stdout && !output_pinned {
+        if effective_output.is_none() && !is_stdout && !output_pinned {
             let get_cd = current_response
                 .headers()
                 .get(CONTENT_DISPOSITION)
@@ -6975,10 +7846,11 @@ async fn download_file(
                 }
 
                 let unnumbered_new_path = output_path.clone();
-                let (resolved_path, was_renamed, next_counter) = if let Some(shared) =
-                    shared_used_filenames
-                {
-                    let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let (resolved_path, was_renamed, next_counter) = {
+                    let mut map = ctx
+                        .used_filenames
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(old_key) = initial_canonical_key.take() {
                         if let Some(prev_count) = prev_used_counter {
                             map.insert(old_key, prev_count);
@@ -6987,22 +7859,13 @@ async fn download_file(
                         }
                     }
                     prev_used_counter = map.get(&unnumbered_new_path).copied();
-                    let (rp, wr) =
-                        resolve_unique_output_path(&output_path, args, &mut map, dir_cache)?;
+                    let (rp, wr) = resolve_unique_output_path(
+                        &output_path,
+                        args,
+                        &mut map,
+                        &mut ctx.dir_cache,
+                    )?;
                     let nc = *map.get(&unnumbered_new_path).unwrap_or(&1);
-                    (rp, wr, nc)
-                } else {
-                    if let Some(old_key) = initial_canonical_key.take() {
-                        if let Some(prev_count) = prev_used_counter {
-                            used_filenames.insert(old_key, prev_count);
-                        } else {
-                            used_filenames.remove(&old_key);
-                        }
-                    }
-                    prev_used_counter = used_filenames.get(&unnumbered_new_path).copied();
-                    let (rp, wr) =
-                        resolve_unique_output_path(&output_path, args, used_filenames, dir_cache)?;
-                    let nc = *used_filenames.get(&unnumbered_new_path).unwrap_or(&1);
                     (rp, wr, nc)
                 };
                 if was_renamed && !args.quiet {
@@ -7016,7 +7879,7 @@ async fn download_file(
                 if let Some(fname) = output_path.file_name().and_then(|s| s.to_str()) {
                     final_filename = fname.to_string();
                 }
-                *resolved_output = Some(PinnedOutput {
+                state.resolved_output = Some(PinnedOutput {
                     output_path: output_path.clone(),
                     canonical_key: unnumbered_new_path.clone(),
                     next_counter,
@@ -7035,14 +7898,15 @@ async fn download_file(
                         parent,
                         args.tempnamelen,
                         args.debug,
+                        args.debug_secrets,
                     ));
                 }
 
-                check_path_before_open(&output_path, dir_cache)?;
+                check_path_before_open(&output_path, &mut ctx.dir_cache)?;
 
-                output_info = stat_file_via_cache(&output_path, dir_cache)?;
+                output_info = stat_file_via_cache(&output_path, &mut ctx.dir_cache)?;
                 if let Some(ref tp) = temp_path {
-                    temp_info = stat_file_via_cache(tp, dir_cache)?;
+                    temp_info = stat_file_via_cache(tp, &mut ctx.dir_cache)?;
                 }
                 deferred_local_eval = false;
 
@@ -7052,13 +7916,46 @@ async fn download_file(
                     && temp_path.as_deref() != Some(old_tp)
                 {
                     let parent = safe_parent(old_tp);
-                    if let Ok(dir) = get_cached_dir(dir_cache, parent)
+                    if let Ok(dir) = get_cached_dir(&mut ctx.dir_cache, parent)
                         && let Some(old_name) = old_tp.file_name()
+                        && let Ok(meta) = dir.symlink_metadata(old_name)
+                        && meta.file_type().is_file()
                     {
-                        let _ = dir.remove_file(old_name);
-                        if args.debug {
+                        let owner_ok = {
+                            #[cfg(unix)]
+                            {
+                                use cap_std::fs::MetadataExt;
+                                args.insecure_owner
+                                    || meta.uid() == rustix::process::getuid().as_raw()
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                true
+                            }
+                        };
+                        if owner_ok {
+                            match dir.remove_file(old_name) {
+                                Ok(()) => {
+                                    if args.debug {
+                                        eprintln!(
+                                            "[DEBUG] Removed orphaned temp file '{}' (filename changed on resume)",
+                                            old_tp.display()
+                                        );
+                                    }
+                                },
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                                Err(e) => {
+                                    if args.debug {
+                                        eprintln!(
+                                            "[DEBUG] Failed to remove orphaned temp file '{}': {e}",
+                                            old_tp.display()
+                                        );
+                                    }
+                                },
+                            }
+                        } else if args.debug {
                             eprintln!(
-                                "[DEBUG] Removed orphaned temp file '{}' (filename changed on resume)",
+                                "[DEBUG] Skipping removal of orphaned temp file '{}' owned by another user",
                                 old_tp.display()
                             );
                         }
@@ -7071,10 +7968,13 @@ async fn download_file(
                     output_info.as_ref(),
                     temp_info.as_ref(),
                     args,
-                    total_known,
-                    effective_lm,
-                    expected_sha256,
-                    dir_cache,
+                    TargetEvalMeta {
+                        expected_length: total_known,
+                        last_modified: effective_lm,
+                        expected_sha256: overrides.expected_sha256,
+                        force_resume: overrides.force_resume,
+                    },
+                    &mut ctx.dir_cache,
                 )? {
                     LocalTargetAction::AlreadyComplete => return Ok(()),
                     LocalTargetAction::Proceed { start_byte: sb, force_truncate: ft } => (sb, ft),
@@ -7126,19 +8026,13 @@ async fn download_file(
         if !cd_renamed && deferred_local_eval {
             deferred_local_eval = false;
             let unnumbered_output_path = output_path.clone();
-            let (resolved_path, was_renamed, next_counter) = if let Some(shared) =
-                shared_used_filenames
-            {
-                let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let (resolved_path, was_renamed, next_counter) = {
+                let mut map =
+                    ctx.used_filenames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 prev_used_counter = map.get(&unnumbered_output_path).copied();
-                let (rp, wr) = resolve_unique_output_path(&output_path, args, &mut map, dir_cache)?;
-                let nc = *map.get(&unnumbered_output_path).unwrap_or(&1);
-                (rp, wr, nc)
-            } else {
-                prev_used_counter = used_filenames.get(&unnumbered_output_path).copied();
                 let (rp, wr) =
-                    resolve_unique_output_path(&output_path, args, used_filenames, dir_cache)?;
-                let nc = *used_filenames.get(&unnumbered_output_path).unwrap_or(&1);
+                    resolve_unique_output_path(&output_path, args, &mut map, &mut ctx.dir_cache)?;
+                let nc = *map.get(&unnumbered_output_path).unwrap_or(&1);
                 (rp, wr, nc)
             };
             if was_renamed && !args.quiet {
@@ -7167,13 +8061,14 @@ async fn download_file(
                     parent,
                     args.tempnamelen,
                     args.debug,
+                    args.debug_secrets,
                 ));
             }
 
-            check_path_before_open(&output_path, dir_cache)?;
-            output_info = stat_file_via_cache(&output_path, dir_cache)?;
+            check_path_before_open(&output_path, &mut ctx.dir_cache)?;
+            output_info = stat_file_via_cache(&output_path, &mut ctx.dir_cache)?;
             if let Some(ref tp) = temp_path {
-                temp_info = stat_file_via_cache(tp, dir_cache)?;
+                temp_info = stat_file_via_cache(tp, &mut ctx.dir_cache)?;
             }
 
             let (new_start_byte, new_force_truncate) = match evaluate_local_target(
@@ -7182,10 +8077,13 @@ async fn download_file(
                 output_info.as_ref(),
                 temp_info.as_ref(),
                 args,
-                total_known,
-                effective_lm,
-                expected_sha256,
-                dir_cache,
+                TargetEvalMeta {
+                    expected_length: total_known,
+                    last_modified: effective_lm,
+                    expected_sha256: overrides.expected_sha256,
+                    force_resume: overrides.force_resume,
+                },
+                &mut ctx.dir_cache,
             )? {
                 LocalTargetAction::AlreadyComplete => return Ok(()),
                 LocalTargetAction::Proceed { start_byte: sb, force_truncate: ft } => (sb, ft),
@@ -7238,8 +8136,9 @@ async fn download_file(
                     output_path.display()
                 );
             }
-            if let Some(expected) = expected_sha256 {
-                verify_sha256_file(&output_path, expected, args.quiet, dir_cache)?;
+            if let Some(expected) = overrides.expected_sha256 {
+                verify_sha256_file_async(&output_path, expected, args.quiet, &mut ctx.dir_cache)
+                    .await?;
             }
             return Ok(());
         }
@@ -7248,11 +8147,11 @@ async fn download_file(
         break;
     }
 
-    if resolved_output.is_none() {
-        *resolved_output = pending_pin.take();
+    if state.resolved_output.is_none() {
+        state.resolved_output = pending_pin.take();
     }
 
-    let effective_last_modified = get_last_modified.as_deref().or(head_last_modified);
+    let effective_last_modified = get_last_modified.as_deref().or(head_last_modified.as_deref());
 
     let server_mtime = if args.server_timestamps {
         effective_last_modified.and_then(parse_http_date)
@@ -7285,58 +8184,41 @@ async fn download_file(
         return Ok(());
     }
 
-    let mut effective_args = args.clone();
-    if args.newer && output_info.is_some() {
-        effective_args.overwrite = true;
-    }
+    let allow_overwrite = args.overwrite || (args.newer && output_info.is_some());
     // Automatically use atomic temp-file replacement when `--overwrite -N` replaces an
     // existing local file from byte 0 (preserving in-place resume when `-c` resumes at > 0).
     let auto_temp_for_overwrite_newer =
         args.overwrite && args.newer && output_info.is_some() && start_byte == 0;
-    if force_temp_for_verify || auto_temp_for_overwrite_newer {
-        effective_args.temp = true;
-        if temp_path.is_none() {
-            let parent = output_path.parent().unwrap_or(Path::new("."));
-            temp_path = Some(generate_deterministic_temp_filename(
-                &current_url,
-                &final_filename,
-                parent,
-                args.tempnamelen,
-                args.debug,
-            ));
-        }
+    let use_temp = args.temp || force_temp_for_verify || auto_temp_for_overwrite_newer;
+    if use_temp && temp_path.is_none() {
+        let parent = output_path.parent().unwrap_or(Path::new("."));
+        temp_path = Some(generate_deterministic_temp_filename(
+            &current_url,
+            &final_filename,
+            parent,
+            args.tempnamelen,
+            args.debug,
+            args.debug_secrets,
+        ));
     }
 
-    *dest_touched = true;
+    let plan = TransferPlan {
+        start_byte,
+        remaining_bytes,
+        force_truncate,
+        allow_overwrite,
+        allow_resume: effective_resume,
+        expected_sha256: overrides.expected_sha256,
+        server_mtime,
+    };
 
-    if effective_args.temp {
-        let path_buf = temp_path.clone().expect("Logic error: temp path missing");
-        download_to_temp(
-            response,
-            &output_path,
-            &effective_args,
-            start_byte,
-            remaining_bytes,
-            force_truncate,
-            path_buf,
-            expected_sha256,
-            dir_cache,
-            server_mtime,
-        )
-        .await?;
+    state.dest_touched = true;
+
+    if use_temp {
+        let path_buf = temp_path.expect("Logic error: temp path missing");
+        download_to_temp(response, &output_path, path_buf, args, plan, &mut ctx.dir_cache).await?;
     } else {
-        download_direct(
-            response,
-            &output_path,
-            &effective_args,
-            start_byte,
-            remaining_bytes,
-            force_truncate,
-            expected_sha256,
-            dir_cache,
-            server_mtime,
-        )
-        .await?;
+        download_direct(response, &output_path, args, plan, &mut ctx.dir_cache).await?;
     }
 
     Ok(())
@@ -7345,49 +8227,65 @@ async fn download_file(
 async fn download_to_temp(
     response: Response,
     output_path: &Path,
-    args: &Args,
-    start_byte: u64,
-    remaining_bytes: Option<u64>,
-    force_truncate: bool,
     temp_path: PathBuf,
-    expected_sha256: Option<&str>,
+    args: &Arc<Args>,
+    plan: TransferPlan<'_>,
     dir_cache: &mut DirCache,
-    server_mtime: Option<SystemTime>,
 ) -> Result<PathBuf> {
     if !args.quiet {
-        if start_byte > 0 && !force_truncate {
+        if plan.start_byte > 0 && !plan.force_truncate {
             eprintln!("Resuming with temporary file: {}", temp_path.display());
         } else {
             eprintln!("Using temporary file: {}", temp_path.display());
         }
     }
 
-    let actual_start_byte = if force_truncate {
+    let actual_start_byte = if plan.force_truncate {
         0
-    } else if start_byte > 0 {
-        start_byte
+    } else if plan.start_byte > 0 {
+        plan.start_byte
     } else {
         0
     };
 
     // Open temp file BEFORE arming the signal handler guard so an existing file is
-    // never unlinked prior to ownership/device checks, and keep `_temp_guard` alive
-    // so early `?` returns always clear CURRENT_TEMP_PATH automatically.
-    let std_file =
-        open_temp_file_safely(&temp_path, args, actual_start_byte, force_truncate, dir_cache)
-            .map_err(|e| with_exit_code(EXIT_FILE_WRITE, e.context("Failed to open temp file")))?;
+    // never unlinked before ownership/device checks, and keep `temp_guard` alive
+    // so early `?` returns always clear CURRENT_TEMP_PATHS automatically.
+    let parent_dir = get_cached_dir(dir_cache, safe_parent(&temp_path))
+        .and_then(Dir::try_clone)
+        .map_err(|e| {
+            with_exit_code(
+                EXIT_FILE_WRITE,
+                anyhow::Error::from(e).context("Failed to open temp file parent directory"),
+            )
+        })?;
+    let pinned_dir = parent_dir.try_clone().ok();
+    let open_path = temp_path.clone();
+    let open_args = Arc::clone(args);
+    let force_truncate = plan.force_truncate;
+    let need_read = plan.expected_sha256.is_some();
+    let std_file = tokio::task::spawn_blocking(move || {
+        open_temp_file_safely_in_dir(
+            &parent_dir,
+            &open_path,
+            &open_args,
+            actual_start_byte,
+            force_truncate,
+            need_read,
+        )
+    })
+    .await
+    .map_err(|e| with_exit_code(EXIT_FILE_WRITE, anyhow::anyhow!("Temp open task failed: {e}")))?
+    .map_err(|e| with_exit_code(EXIT_FILE_WRITE, e.context("Failed to open temp file")))?;
 
-    let pinned_dir = get_cached_dir(dir_cache, safe_parent(&temp_path))
-        .and_then(cap_std::fs::Dir::try_clone)
-        .ok();
-    let _temp_guard = TempPathGuard::arm(pinned_dir, &temp_path);
+    let temp_guard = TempPathGuard::arm(pinned_dir, &temp_path);
 
     let mut async_file = tokio::fs::File::from_std(std_file);
     let bytes_written = match write_response_to_file(
         response,
         &mut async_file,
         args,
-        remaining_bytes,
+        plan.remaining_bytes,
         actual_start_byte,
         output_path.to_str().unwrap_or(""),
     )
@@ -7411,8 +8309,9 @@ async fn download_to_temp(
         Err(e) => return Err(with_exit_code(EXIT_FILE_WRITE, e)),
     }
 
-    if let Some(mtime) = server_mtime {
-        let std_file = async_file.into_std().await;
+    let mut std_file = async_file.into_std().await;
+
+    if let Some(mtime) = plan.server_mtime {
         if let Err(e) = set_mtime_on_fd(&std_file, mtime) {
             if args.debug {
                 eprintln!("[DEBUG] futimens on temp file failed: {e}");
@@ -7420,23 +8319,34 @@ async fn download_to_temp(
         } else if args.debug {
             eprintln!("[DEBUG] Set temp file mtime via futimens before rename");
         }
-        drop(std_file);
-    } else {
-        drop(async_file);
     }
 
-    if let Some(expected) = expected_sha256
-        && let Err(e) = verify_sha256_file(&temp_path, expected, args.quiet, dir_cache)
-    {
-        if !args.keep_temp {
-            remove_temp_via_cache(&temp_path, dir_cache);
+    if let Some(expected) = plan.expected_sha256 {
+        match verify_sha256_fd_async(std_file, &temp_path, expected, args.quiet).await {
+            Ok(f) => std_file = f,
+            Err(e) => {
+                if !args.keep_temp {
+                    remove_temp_via_cache(&temp_path, dir_cache);
+                }
+                return Err(e);
+            },
         }
-        return Err(e);
     }
 
-    let move_result = perform_atomic_move(&temp_path, output_path, args, dir_cache)
-        .map_err(|e| with_exit_code(EXIT_FILE_WRITE, e));
-    drop(_temp_guard);
+    let dev_ino = file_dev_ino(&std_file)
+        .map_err(|e| with_exit_code(EXIT_FILE_WRITE, anyhow::Error::from(e)))?;
+    drop(std_file);
+
+    let move_result = perform_atomic_move_checked(
+        &temp_path,
+        output_path,
+        plan.allow_overwrite,
+        args.quiet,
+        Some(dev_ino),
+        dir_cache,
+    )
+    .map_err(|e| with_exit_code(EXIT_FILE_WRITE, e));
+    drop(temp_guard);
 
     match move_result {
         Ok(path) => {
@@ -7464,57 +8374,90 @@ async fn download_to_temp(
 async fn download_direct(
     response: Response,
     output_path: &Path,
-    args: &Args,
-    start_byte: u64,
-    remaining_bytes: Option<u64>,
-    force_truncate: bool,
-    expected_sha256: Option<&str>,
+    args: &Arc<Args>,
+    plan: TransferPlan<'_>,
     dir_cache: &mut DirCache,
-    server_mtime: Option<SystemTime>,
 ) -> Result<PathBuf> {
-    let (std_file, actual_path) =
-        match open_file_securely(output_path, args, start_byte, force_truncate, dir_cache) {
-            Ok((f, _existed)) => (f, output_path.to_path_buf()),
-            Err(e) => {
-                // Check if the root cause is ENAMETOOLONG
-                let is_too_long = e
-                    .chain()
-                    .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-                    .any(is_name_too_long);
+    let parent_dir = get_cached_dir(dir_cache, safe_parent(output_path))
+        .and_then(Dir::try_clone)
+        .map_err(|e| with_exit_code(EXIT_FILE_WRITE, e))?;
+    let open_path = output_path.to_path_buf();
+    let open_args = Arc::clone(args);
+    let start_byte = plan.start_byte;
+    let force_truncate = plan.force_truncate;
+    let allow_overwrite = plan.allow_overwrite;
+    let allow_resume = plan.allow_resume;
 
-                if is_too_long {
-                    let truncated = resolve_output_path(output_path)?;
-                    if truncated == output_path {
-                        return Err(PermanentError::FilenameTooLong.into());
-                    }
-                    if !args.quiet {
-                        eprintln!("Filename too long, truncating to: {}", truncated.display());
-                    }
+    let open_res = tokio::task::spawn_blocking(move || {
+        open_file_securely_in_dir(
+            &parent_dir,
+            &open_path,
+            &open_args,
+            start_byte,
+            force_truncate,
+            allow_overwrite,
+            allow_resume,
+        )
+    })
+    .await
+    .map_err(|e| with_exit_code(EXIT_FILE_WRITE, anyhow::anyhow!("File open task failed: {e}")))?;
 
-                    // Retry with truncated path
-                    match open_file_securely(
-                        &truncated,
-                        args,
+    let (std_file, actual_path) = match open_res {
+        Ok((f, _existed)) => (f, output_path.to_path_buf()),
+        Err(e) => {
+            // Check if the root cause is ENAMETOOLONG
+            let is_too_long = e
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .any(is_name_too_long);
+
+            if is_too_long {
+                let truncated = resolve_output_path(output_path)?;
+                if truncated == output_path {
+                    return Err(PermanentError::FilenameTooLong.into());
+                }
+                if !args.quiet {
+                    eprintln!("Filename too long, truncating to: {}", truncated.display());
+                }
+
+                let retry_dir = get_cached_dir(dir_cache, safe_parent(&truncated))
+                    .and_then(Dir::try_clone)
+                    .map_err(|err| with_exit_code(EXIT_FILE_WRITE, err))?;
+                let retry_path = truncated.clone();
+                let retry_args = Arc::clone(args);
+                let retry_res = tokio::task::spawn_blocking(move || {
+                    open_file_securely_in_dir(
+                        &retry_dir,
+                        &retry_path,
+                        &retry_args,
                         start_byte,
                         force_truncate,
-                        dir_cache,
-                    ) {
-                        Ok((f, _)) => (f, truncated),
-                        Err(e) => return Err(with_exit_code(EXIT_FILE_WRITE, e)),
-                    }
-                } else {
-                    return Err(with_exit_code(EXIT_FILE_WRITE, e));
+                        allow_overwrite,
+                        allow_resume,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    with_exit_code(EXIT_FILE_WRITE, anyhow::anyhow!("File open task failed: {err}"))
+                })?;
+
+                match retry_res {
+                    Ok((f, _)) => (f, truncated),
+                    Err(err) => return Err(with_exit_code(EXIT_FILE_WRITE, err)),
                 }
-            },
-        };
+            } else {
+                return Err(with_exit_code(EXIT_FILE_WRITE, e));
+            }
+        },
+    };
 
     let mut file = tokio::fs::File::from_std(std_file);
     let bytes_written = write_response_to_file(
         response,
         &mut file,
         args,
-        remaining_bytes,
-        start_byte,
+        plan.remaining_bytes,
+        plan.start_byte,
         output_path.to_str().unwrap_or(""),
     )
     .await?;
@@ -7526,7 +8469,7 @@ async fn download_direct(
 
     // Apply server timestamp via futimens on the still-open fd, after fsync.
     // This avoids reopening the file and is TOCTOU-safe.
-    if let Some(mtime) = server_mtime {
+    if let Some(mtime) = plan.server_mtime {
         let std_file = file.into_std().await;
         if let Err(e) = set_mtime_on_fd(&std_file, mtime) {
             if args.debug {
@@ -7535,23 +8478,20 @@ async fn download_direct(
         } else if args.debug {
             eprintln!("[DEBUG] Set output file mtime via futimens");
         }
-        // Must drop the std file handle so the blocking SHA256 read can open it
+        // Drop the std file handle before verifying the completed file.
         drop(std_file);
     } else {
         drop(file);
     }
 
-    // Verify SHA256 after writing and syncing. (Note: when a hash is expected,
-    // download_file routes through download_to_temp instead, so this path only
-    // runs for defensive/legacy callers; both destinations are final paths.)
-    if let Some(expected) = expected_sha256 {
-        verify_sha256_file(&actual_path, expected, args.quiet, dir_cache)?;
+    if let Some(expected) = plan.expected_sha256 {
+        verify_sha256_file_async(&actual_path, expected, args.quiet, dir_cache).await?;
     }
 
     if !args.quiet {
         eprintln!(
             "Downloaded {} to {}",
-            HumanBytes(bytes_written + start_byte),
+            HumanBytes(bytes_written + plan.start_byte),
             actual_path.display()
         );
     }
@@ -7596,9 +8536,6 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
         pb
     };
 
-    // Use the raw stream.
-    // Since we are now on 'current_thread' runtime, we don't need fancy
-    // buffering to avoid cross-thread wakeups, because there are no other threads.
     let mut stream = response.bytes_stream();
 
     // Reusable inactivity timer. (The client also carries read_timeout/connect_timeout
@@ -7619,21 +8556,27 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
     // cleanly and skip the end-of-stream length check below, because a short
     // read is exactly what the consumer asked for.
     let mut pipe_closed = false;
+    // Capture stream/timeout/limit errors so buffered bytes are always flushed before returning,
+    // allowing subsequent resume retries to continue from the exact flushed byte offset.
+    let mut loop_err: Option<anyhow::Error> = None;
 
     loop {
         let chunk_result = tokio::select! {
-            res = stream.next() => res,
+            biased;
             () = &mut sleep_timer => {
-                return Err(ReadTimeout::Stalled { secs: args.timeout }.into());
+                loop_err = Some(ReadTimeout::Stalled { secs: args.timeout }.into());
+                break;
             }
             () = &mut slow_drip_timer, if slow_drip_rule.is_some() => {
                 let rule = slow_drip_rule.expect("slow_drip_rule checked by select guard");
-                return Err(ReadTimeout::SlowDrip {
+                loop_err = Some(ReadTimeout::SlowDrip {
                     received: window_bytes,
                     required: rule.min_bytes,
                     window: rule.window,
                 }.into());
+                break;
             }
+            res = stream.next() => res,
         };
 
         match chunk_result {
@@ -7641,9 +8584,10 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
                 let chunk_len = chunk.len() as u64;
 
                 if let Some(max_size) = args.max_size
-                    && start_byte + bytes_written + chunk_len > max_size
+                    && start_byte.saturating_add(bytes_written).saturating_add(chunk_len) > max_size
                 {
-                    return Err(PermanentError::DownloadExceedsLimit { max: max_size }.into());
+                    loop_err = Some(PermanentError::DownloadExceedsLimit { max: max_size }.into());
+                    break;
                 }
 
                 if let Err(e) = writer.write_all(&chunk).await {
@@ -7661,13 +8605,15 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
                 // Reset inactivity timeout on EVERY chunk received,
                 // not just when the UI updates.
                 let now = Instant::now();
-                sleep_timer.as_mut().reset(now + Duration::from_secs(args.timeout));
+                sleep_timer
+                    .as_mut()
+                    .reset(checked_deadline(now, Duration::from_secs(args.timeout)));
 
                 if let Some(rule) = slow_drip_rule {
                     window_bytes = window_bytes.saturating_add(chunk_len);
                     if window_bytes >= rule.min_bytes {
                         window_bytes = 0;
-                        slow_drip_timer.as_mut().reset(now + rule.window);
+                        slow_drip_timer.as_mut().reset(checked_deadline(now, rule.window));
                     }
                 }
 
@@ -7680,7 +8626,10 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
                     last_update = Instant::now();
                 }
             },
-            Some(Err(e)) => return Err(e.into()),
+            Some(Err(e)) => {
+                loop_err = Some(e.into());
+                break;
+            },
             None => break,
         }
     }
@@ -7688,11 +8637,19 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
     if !args.quiet && accumulated_bytes > 0 {
         pb.inc(accumulated_bytes);
     }
-    // Flush; on stdout a broken pipe here is also a clean consumer-side close.
+    // Always flush buffered bytes before propagating any stream/timeout error so
+    // resumed retries observe every byte already received from the peer.
     if let Err(e) = writer.flush().await
         && !(is_stdout_dest && e.kind() == std::io::ErrorKind::BrokenPipe)
     {
+        if let Some(err) = loop_err {
+            return Err(err);
+        }
         return Err(with_exit_code(EXIT_FILE_WRITE, e));
+    }
+
+    if let Some(err) = loop_err {
+        return Err(err);
     }
 
     // End-of-stream length check: a natural EOF must have delivered exactly
@@ -7719,6 +8676,11 @@ async fn write_response_to_file<W: AsyncWrite + Unpin>(
 //#[tokio::main]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    enum RunOutcome {
+        Finished(Result<()>),
+        Cancelled(Vec<(PathBuf, Dir)>),
+    }
+
     // Install the default crypto provider (aws-lc-rs) globally
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -7729,7 +8691,10 @@ async fn main() -> ExitCode {
     // Parse args early to set keep_temp flag
     let mut args = Args::parse();
 
-    // --debug implies --verbose
+    // --debug-secrets implies --debug, and --debug implies --verbose
+    if args.debug_secrets {
+        args.debug = true;
+    }
     if args.debug {
         args.verbose = true;
     }
@@ -7743,27 +8708,59 @@ async fn main() -> ExitCode {
     let no_hsts_update = args.no_hsts_update || args.disable_hsts;
     let hsts_path =
         if let Some(ref p) = args.hsts_file { PathBuf::from(p) } else { get_default_hsts_path() };
-    let mut hsts_db = if args.disable_hsts { HashMap::new() } else { load_hsts_db(&hsts_path) };
+    let hsts_db = if args.disable_hsts { HashMap::new() } else { load_hsts_db(&hsts_path) };
+    let shared_hsts = Arc::new(std::sync::Mutex::new(hsts_db));
 
-    let exit_code = tokio::select! {
-        result = run_with_args(args, &mut hsts_db) => {
-            match result {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    let code = classify_exit_code(&e);
-                    eprintln!("Error: {e:#}");
-                    ExitCode::from(code)
-                }
-            }
-        },
-        () = shutdown_signal() => {
-            let keep_temp = KEEP_TEMP_ON_CANCEL.load(Ordering::SeqCst);
+    // Register SIGTERM handler eagerly before entering `select!` so signals arriving
+    // during startup are never dropped.
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("failed to install SIGTERM handler");
+
+    let shutdown_fut = async {
+        let ctrl_c = async {
+            tokio::signal::ctrl_c().await.expect("failed to install Ctrl+C handler");
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            sigterm.recv().await;
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        tokio::select! {
+            biased;
+            () = ctrl_c => {},
+            () = terminate => {},
+        }
+    };
+
+    let outcome = tokio::select! {
+        biased;
+        () = shutdown_fut => {
             let temp_paths: Vec<(PathBuf, Dir)> = CURRENT_TEMP_PATHS
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .drain()
                 .collect();
+            RunOutcome::Cancelled(temp_paths)
+        },
+        result = run_with_args_shared(args, Arc::clone(&shared_hsts)) => {
+            RunOutcome::Finished(result)
+        },
+    };
 
+    let exit_code = match outcome {
+        RunOutcome::Finished(Ok(())) => ExitCode::SUCCESS,
+        RunOutcome::Finished(Err(e)) => {
+            let code = classify_exit_code(&e);
+            eprintln!("Error: {e:#}");
+            ExitCode::from(code)
+        },
+        RunOutcome::Cancelled(temp_paths) => {
+            // All download futures and open file handles have been dropped once `select!`
+            // finishes, so temp-file cleanup cannot race with active writers or fail on
+            // open handles.
+            let keep_temp = KEEP_TEMP_ON_CANCEL.load(Ordering::SeqCst);
             if temp_paths.is_empty() {
                 eprintln!("\nDownload cancelled.");
             } else if keep_temp {
@@ -7772,8 +8769,6 @@ async fn main() -> ExitCode {
                 }
                 eprintln!("Resume with: {} --temp --continue <url>", env!("CARGO_PKG_NAME"));
             } else {
-                // Blocking I/O is acceptable here: the runtime is shutting down
-                // and no other tasks can be running. Unlinks go through pinned dir handles.
                 let mut removed_any = false;
                 for (tp, dir) in temp_paths {
                     if tp.file_name().is_some_and(|name| dir.remove_file(name).is_ok()) {
@@ -7787,39 +8782,16 @@ async fn main() -> ExitCode {
                 }
             }
             ExitCode::FAILURE
-        }
+        },
     };
 
     // Save HSTS database exactly once, regardless of how we exited (skip if --no-hsts-update or --disable-hsts)
     if !no_hsts_update {
-        save_hsts_db(&hsts_path, &hsts_db);
+        let hsts_guard = shared_hsts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        save_hsts_db(&hsts_path, &hsts_guard);
     }
 
     exit_code
-}
-
-/// Helper to listen for Ctrl+C (SIGINT) and SIGTERM (Unix)
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        tokio::signal::ctrl_c().await.expect("failed to install Ctrl+C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        // Handle SIGTERM (standard kill command)
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install signal handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>(); // Wait forever on Windows/other
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
-    }
 }
 
 #[cfg(test)] mod tests;

@@ -64,33 +64,6 @@ pub struct ParsedContentDisposition {
     pub params: BTreeMap<String, String>,
 }
 
-impl ParsedContentDisposition {
-    #[allow(dead_code)]
-    pub fn name(&self) -> Option<String> {
-        self.params.get("name").cloned()
-    }
-    #[allow(dead_code)]
-    pub fn filename_full(&self) -> Option<String> {
-        self.params.get("filename").cloned()
-    }
-    #[allow(dead_code)]
-    pub fn filename(&self) -> Option<(String, Option<String>)> {
-        let clone = self.params.get("filename").cloned();
-        match clone {
-            Some(c) => {
-                let mut arr: Vec<&str> = c.split('.').collect();
-                let last = arr.pop();
-                let first = arr.join(".");
-                Some(match last {
-                    Some(l) => (first, Some(l.to_owned())),
-                    None => (first, None),
-                })
-            },
-            None => None,
-        }
-    }
-}
-
 /// Process RFC 7230 §3.2.6 quoted-pair sequences inside a quoted-string body.
 /// Inside a quoted-string, `\X` represents the literal character X for any X.
 /// Allocates only when a backslash is present.
@@ -265,8 +238,10 @@ fn parse_param_content(content: &str) -> ParamContent {
             }
 
             if valid {
-                let decoded = charset.decode_without_bom_handling(&combined_bytes).0.into_owned();
-                map.insert(base, decoded);
+                let (decoded, had_errors) = charset.decode_without_bom_handling(&combined_bytes);
+                if !had_errors {
+                    map.insert(base, decoded.into_owned());
+                }
             }
         } else {
             let mut combined = first_val.clone();
@@ -302,8 +277,10 @@ fn parse_param_content(content: &str) -> ParamContent {
         let Some(decoded_bytes) = percent_decode_strict(encoded) else {
             continue;
         };
-        let decoded = charset.decode_without_bom_handling(&decoded_bytes).0.into_owned();
-        map.insert(base, decoded);
+        let (decoded, had_errors) = charset.decode_without_bom_handling(&decoded_bytes);
+        if !had_errors {
+            map.insert(base, decoded.into_owned());
+        }
     }
 
     ParamContent { value: value.into(), params: map }
@@ -641,7 +618,7 @@ mod tests {
         let header = r#"attachment; filename="""#;
         let dis = parse_content_disposition(header);
         // Empty quoted string should result in empty string
-        assert_eq!(dis.params.get("filename"), Some(&"".to_string()));
+        assert_eq!(dis.params.get("filename"), Some(&String::new()));
     }
 
     #[test]
@@ -725,7 +702,7 @@ mod tests {
     fn test_empty_header() {
         let dis = parse_content_disposition("");
         // Empty disposition type defaults to inline per DispositionType::default()
-        assert_eq!(dis.disposition, DispositionType::Extension("".to_string()));
+        assert_eq!(dis.disposition, DispositionType::Extension(String::new()));
     }
 
     #[test]

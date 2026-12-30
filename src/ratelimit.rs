@@ -597,53 +597,45 @@ pub fn parse_ratelimit_policy_headers(headers: &HeaderMap, debug: bool) -> Vec<Q
 
             for (k, v) in item.params {
                 match k.as_str() {
-                    "q" => match v {
+                    "q" => {
                         // §2.1.1: "q" MUST be a non-negative Integer
-                        SfParamValue::Integer(n) => {
-                            if let Some(val) = sf_non_negative_u64(n) {
-                                q = Some(val);
-                            } else {
-                                valid = false;
-                                break;
-                            }
-                        },
-                        _ => {
+                        let SfParamValue::Integer(n) = v else {
                             valid = false;
                             break;
-                        },
+                        };
+                        let Some(val) = sf_non_negative_u64(n) else {
+                            valid = false;
+                            break;
+                        };
+                        q = Some(val);
                     },
                     "qu" => {
                         // §2.1.2: "qu" MUST be a String
-                        if let SfParamValue::String(ref unit_str) = v {
-                            qu = QuotaUnit::from_str_param(unit_str);
-                        } else {
+                        let SfParamValue::String(ref unit_str) = v else {
                             valid = false;
                             break;
-                        }
+                        };
+                        qu = QuotaUnit::from_str_param(unit_str);
                     },
-                    "w" => match v {
+                    "w" => {
                         // §2.1.3: "w" MUST be a non-negative, non-zero Integer
-                        SfParamValue::Integer(n) => {
-                            if let Some(val) = sf_positive_u64(n) {
-                                w = Some(val);
-                            } else {
-                                valid = false;
-                                break;
-                            }
-                        },
-                        _ => {
+                        let SfParamValue::Integer(n) = v else {
                             valid = false;
                             break;
-                        },
+                        };
+                        let Some(val) = sf_positive_u64(n) else {
+                            valid = false;
+                            break;
+                        };
+                        w = Some(val);
                     },
                     "pk" => {
                         // §2.1.4: "pk" MUST be a Byte Sequence
-                        if let SfParamValue::ByteSeq(b) = v {
-                            pk = Some(b);
-                        } else {
+                        let SfParamValue::ByteSeq(b) = v else {
                             valid = false;
                             break;
-                        }
+                        };
+                        pk = Some(b);
                     },
                     _ => {}, // Unknown parameters MUST be ignored (§2.1)
                 }
@@ -700,12 +692,15 @@ pub fn parse_ratelimit_headers(headers: &HeaderMap, debug: bool) -> Vec<ServiceL
     let mut seen_names = HashSet::new();
 
     for val in headers.get_all(RATELIMIT_HEADER) {
-        let Ok(s) = val.to_str() else {
+        let Ok(header_str) = val.to_str() else {
             continue;
         };
-        let Some(sf_items) = parse_sf_item_list(s) else {
+        let Some(sf_items) = parse_sf_item_list(header_str) else {
             if debug {
-                eprintln!("[DEBUG] RateLimit: ignoring malformed header '{}'", terminal_safe(s));
+                eprintln!(
+                    "[DEBUG] RateLimit: ignoring malformed header '{}'",
+                    terminal_safe(header_str)
+                );
             }
             continue;
         };
@@ -719,66 +714,56 @@ pub fn parse_ratelimit_headers(headers: &HeaderMap, debug: bool) -> Vec<ServiceL
                 break;
             }
 
-            let mut a: Option<u64> = None;
-            let mut w: Option<u64> = None;
-            let mut pk: Option<Vec<u8>> = None;
-            let mut c: Option<u64> = None;
+            let mut available_quota: Option<u64> = None;
+            let mut effective_window: Option<u64> = None;
+            let mut partition_key: Option<Vec<u8>> = None;
+            let mut cost: Option<u64> = None;
 
-            for (k, v) in item.params {
-                match k.as_str() {
-                    "a" => match v {
+            for (key, val_param) in item.params {
+                match key.as_str() {
+                    "a" => {
                         // §3.1.1: "a" is a REQUIRED non-negative Integer
-                        SfParamValue::Integer(n) => {
-                            if let Some(val) = sf_non_negative_u64(n) {
-                                a = Some(val);
-                            } else {
-                                header_valid = false;
-                                break;
-                            }
-                        },
-                        _ => {
+                        let SfParamValue::Integer(n) = val_param else {
                             header_valid = false;
                             break;
-                        },
+                        };
+                        let Some(val) = sf_non_negative_u64(n) else {
+                            header_valid = false;
+                            break;
+                        };
+                        available_quota = Some(val);
                     },
-                    "w" => match v {
+                    "w" => {
                         // §3.1.2: "w" is an OPTIONAL non-negative Integer (0 is allowed)
-                        SfParamValue::Integer(n) => {
-                            if let Some(val) = sf_non_negative_u64(n) {
-                                w = Some(val);
-                            } else {
-                                header_valid = false;
-                                break;
-                            }
-                        },
-                        _ => {
+                        let SfParamValue::Integer(n) = val_param else {
                             header_valid = false;
                             break;
-                        },
+                        };
+                        let Some(val) = sf_non_negative_u64(n) else {
+                            header_valid = false;
+                            break;
+                        };
+                        effective_window = Some(val);
                     },
                     "pk" => {
                         // §3.1.3: "pk" MUST be a Byte Sequence
-                        if let SfParamValue::ByteSeq(b) = v {
-                            pk = Some(b);
-                        } else {
+                        let SfParamValue::ByteSeq(bytes) = val_param else {
                             header_valid = false;
                             break;
-                        }
+                        };
+                        partition_key = Some(bytes);
                     },
-                    "c" => match v {
+                    "c" => {
                         // §3.1.4: "c" is an OPTIONAL non-negative Integer
-                        SfParamValue::Integer(n) => {
-                            if let Some(val) = sf_non_negative_u64(n) {
-                                c = Some(val);
-                            } else {
-                                header_valid = false;
-                                break;
-                            }
-                        },
-                        _ => {
+                        let SfParamValue::Integer(n) = val_param else {
                             header_valid = false;
                             break;
-                        },
+                        };
+                        let Some(val) = sf_non_negative_u64(n) else {
+                            header_valid = false;
+                            break;
+                        };
+                        cost = Some(val);
                     },
                     _ => {}, // Unknown parameters MUST be ignored (§3.1)
                 }
@@ -787,7 +772,7 @@ pub fn parse_ratelimit_headers(headers: &HeaderMap, debug: bool) -> Vec<ServiceL
             if !header_valid {
                 break;
             }
-            let Some(available_quota) = a else {
+            let Some(available_quota) = available_quota else {
                 header_valid = false;
                 break;
             };
@@ -795,9 +780,9 @@ pub fn parse_ratelimit_headers(headers: &HeaderMap, debug: bool) -> Vec<ServiceL
             header_items.push(ServiceLimitItem {
                 name: item.value,
                 available_quota,
-                effective_window: w,
-                partition_key: pk,
-                cost: c,
+                effective_window,
+                partition_key,
+                cost,
             });
         }
 
@@ -816,7 +801,7 @@ pub fn parse_ratelimit_headers(headers: &HeaderMap, debug: bool) -> Vec<ServiceL
         } else if debug {
             eprintln!(
                 "[DEBUG] RateLimit: ignoring malformed service limit item in '{}'",
-                terminal_safe(s)
+                terminal_safe(header_str)
             );
         }
     }
@@ -1355,7 +1340,7 @@ impl RateLimitTracker {
     /// Compute the remaining wait duration before sending a `method` request to `url` at `now`.
     fn compute_wait_delay(&self, url: &Url, method: &Method, now: Instant) -> Option<Duration> {
         let key_ref = OriginKeyRef::from_url(url)?;
-        let origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+        let origins = self.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let origin_state = origins.get(&key_ref as &dyn OriginKeyView)?;
 
         let mut target = origin_state.next_allowed_origin.filter(|&d| d > now);
@@ -1433,7 +1418,7 @@ impl RateLimitTracker {
             return None;
         }
 
-        let mut origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+        let mut origins = self.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let origin_state = Self::origin_state_mut(&mut origins, key_ref, now);
 
         for p in policies {
@@ -1587,15 +1572,39 @@ pub async fn handle_error_response(
     let wait = rl_tracker.record_response(url, method, status, &headers, args);
 
     let problem_detail = if is_problem_json(&headers) {
-        let mut buf = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(Ok(chunk)) = stream.next().await {
-            if buf.len().saturating_add(chunk.len()) > MAX_PROBLEM_BODY_BYTES {
-                break;
+        let body_timeout = Duration::from_secs(args.timeout.clamp(1, 10));
+        let read_fut = async {
+            let mut buf = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(chunk) => {
+                        if buf.len().saturating_add(chunk.len()) > MAX_PROBLEM_BODY_BYTES {
+                            return None;
+                        }
+                        buf.extend_from_slice(&chunk);
+                    },
+                    Err(e) => {
+                        if args.debug {
+                            eprintln!(
+                                "[DEBUG] Error reading problem+json body: {}",
+                                terminal_safe(&e.to_string())
+                            );
+                        }
+                        return None;
+                    },
+                }
             }
-            buf.extend_from_slice(&chunk);
+            parse_ratelimit_problem_body(&headers, &buf)
+        };
+        if let Ok(detail) = tokio::time::timeout(body_timeout, read_fut).await {
+            detail
+        } else {
+            if args.debug {
+                eprintln!("[DEBUG] Timed out reading problem+json error body");
+            }
+            None
         }
-        parse_ratelimit_problem_body(&headers, &buf)
     } else {
         None
     };
@@ -1775,7 +1784,7 @@ mod tests {
     fn parse_ratelimit_partition_headers_parses_varying_and_fixed_dimensions() {
         let headers = headers_from(&[
             ("RateLimit-Partition", r#"api;user_id;method, "reads";user_id;method=GET"#),
-            ("RateLimit-Partition", r#"API;method"#), // case-insensitive duplicate -> ignored
+            ("RateLimit-Partition", "API;method"), // case-insensitive duplicate -> ignored
         ]);
 
         let parts = parse_ratelimit_partition_headers(&headers, false);
@@ -2055,7 +2064,7 @@ mod tests {
         }
 
         let key_ref = OriginKeyRef::from_url(&url).expect("origin key");
-        let origins = tracker.origins.lock().unwrap_or_else(|e| e.into_inner());
+        let origins = tracker.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let origin_state = origins.get(&key_ref as &dyn OriginKeyView).expect("origin");
         let policy_state = origin_state.policies.get("p").expect("policy");
         assert!(policy_state.deadlines.by_partition.len() <= MAX_PARTITIONS_PER_POLICY);

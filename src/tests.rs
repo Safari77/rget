@@ -7,6 +7,7 @@ fn make_args() -> Args {
         urls: vec!["http://test.com".to_string()],
         output: None,
         output_dir: None,
+        allow_http: false,
         insecure: false,
         no_proxy: false,
         max_redirects: MAX_REDIRECTS,
@@ -29,6 +30,7 @@ fn make_args() -> Args {
         timeout: 30,
         keep_temp: false,
         debug: false,
+        debug_secrets: false,
         content_on_error: false,
         header: vec![],
         input_file: None,
@@ -607,7 +609,7 @@ fn test_truncate_filename_to_limit_preserves_extension() {
     assert_eq!(name.len(), 256);
     let result = truncate_filename_to_limit(&name);
     assert!(result.len() <= MAX_FILENAME_BYTES);
-    assert!(result.ends_with(".txt"));
+    assert_eq!(Path::new(&result).extension().and_then(|e| e.to_str()), Some("txt"));
     // Should truncate base to 251 chars + ".txt" = 255
     assert_eq!(result, format!("{}.txt", "a".repeat(251)));
 }
@@ -641,7 +643,7 @@ fn test_truncate_filename_utf8_boundary_bytes() {
     assert!(std::str::from_utf8(result.as_bytes()).is_ok());
 
     // Should preserve extension
-    assert!(result.ends_with(".txt"));
+    assert_eq!(Path::new(&result).extension().and_then(|e| e.to_str()), Some("txt"));
 
     // The 🦀 (4 bytes) should be dropped since we need to fit in 255 - 4 = 251 for base
     // 250 'a's + ".txt" = 254 bytes
@@ -717,114 +719,57 @@ fn test_is_permanent_error_logic() {
 }
 
 #[test]
-fn test_percent_decode_str_logic() {
-    // Basic space (%20 -> " ")
-    assert_eq!(percent_decode_str("hello%20world"), "hello world");
+fn test_filename_from_url_percent_decode_strict_utf8() {
+    // Valid UTF-8 sequences decode cleanly
+    let u1 = Url::parse("https://example.com/hello%20world.txt").unwrap();
+    assert_eq!(filename_from_url(&u1), "hello world.txt");
 
-    // Valid UTF-8 characters (checkmark)
-    // %E2%9C%93 is the 3-byte sequence for ✓
-    assert_eq!(percent_decode_str("test%E2%9C%93file"), "test✓file");
+    let u2 = Url::parse("https://example.com/test%E2%9C%93file.txt").unwrap();
+    assert_eq!(filename_from_url(&u2), "test\u{2713}file.txt");
 
-    // Invalid Hex (Should be ignored and kept as-is)
-    // 'G' is not a valid hex digit, so logic falls to "else" branch keeping chars
-    assert_eq!(percent_decode_str("foo%GGbar"), "foo%GGbar");
+    // Invalid hex is kept verbatim
+    let u3 = Url::parse("https://example.com/foo%GGbar").unwrap();
+    assert_eq!(filename_from_url(&u3), "foo%GGbar");
 
-    // Valid Hex but Invalid UTF-8 (Should be replaced with "�")
-    // %E2 decodes to byte 226, which is invalid UTF-8 in isolation.
-    // The function uses from_utf8_lossy, so it becomes the replacement char.
-    assert_eq!(percent_decode_str("foo%E2"), "foo\u{FFFD}");
-
-    // Mixed valid/invalid
-    // %20 -> space. %99 -> byte 0x99 (invalid start byte) ->
-    assert_eq!(percent_decode_str("foo%20bar%99"), "foo bar\u{FFFD}");
-
-    // Incomplete
-    assert_eq!(percent_decode_str("foo%A"), "foo%A");
-
-    // Incomplete and invalid
-    assert_eq!(percent_decode_str("foo%Y"), "foo%Y");
-
-    // Mixed case hex
-    // %2f is '/', %5C is '\'
-    assert_eq!(percent_decode_str("path%2fand%5Cmixed"), "path/and\\mixed");
-
-    // %00 (Null), %0A (Newline), %0D (Carriage Return)
-    // The decoder should produce the raw bytes; the sanitizer removes them later.
-    assert_eq!(percent_decode_str("null%00byte"), "null\0byte");
-    assert_eq!(percent_decode_str("line%0Abreak"), "line\nbreak");
-
-    // Overlong UTF-8 sequences are a security risk
-    // %C0%AE is an overlong encoding of '.' (should be %2E)
-    let result = percent_decode_str("%C0%AE");
-    assert_ne!(result, ".", "Overlong UTF-8 for '.' must not decode to '.'");
-    assert!(result.contains('\u{FFFD}'), "Should contain replacement char");
-
-    // %C0%AF is overlong for '/'
-    let result = percent_decode_str("%C0%AF");
-    assert_ne!(result, "/", "Overlong UTF-8 for '/' must not decode to '/'");
-
-    // UTF-16 surrogates are invalid in UTF-8
-    // %ED%A0%80 would be a high surrogate if valid
-    let result = percent_decode_str("%ED%A0%80");
-    assert!(result.contains('\u{FFFD}'), "Surrogate should be rejected");
-}
-
-#[test]
-fn test_percent_decode_security_sequences() {
-    // 1. Overlong Encoding (Security)
-    // %C0%AE is an overlong representation of '.' (0x2E).
-    // Secure decoders should NOT decode this to '.', but to replacement chars or error.
-    let overlong_dot = "%C0%AE";
-    let decoded = percent_decode_str(overlong_dot);
-
-    // We expect REPLACEMENT CHARACTER(s) because Rust rejects overlongs.
-    // It definitely should NOT be "."
-    assert_ne!(decoded, ".");
-    assert!(decoded.contains('\u{FFFD}'));
-
-    // 2. Invalid UTF-8 sequences
-    // %F0%28%8C%28 is not a valid UTF-8 sequence
-    let garbage = "foo%F0%28%8C%28bar";
-    let decoded_garbage = percent_decode_str(garbage);
-    assert_ne!(decoded_garbage, "foo(.(bar"); // Should not decode to random ascii
-    assert!(decoded_garbage.contains('\u{FFFD}'));
-}
-
-#[test]
-fn test_percent_decode_legacy_encoding() {
-    // 1. ISO-8859-1 Encoding
-    // In ISO-8859-1, %E4 is 'ä' (latin small letter a with diaeresis).
-    // In UTF-8, 0xE4 is a leading byte for a 3-byte sequence.
-    // Since we decode strictly as UTF-8 lossy, this must turn into a replacement char.
-    let iso_encoded = "foo-%E4.html";
-    let res = percent_decode_str(iso_encoded);
-
-    assert_eq!(res, "foo-\u{FFFD}.html");
+    // Invalid UTF-8 bytes preserve the raw percent-encoded segment without U+FFFD corruption
+    for raw in [
+        "foo%E2",
+        "foo%20bar%99",
+        "%C0%AE",
+        "%C0%AF",
+        "%ED%A0%80",
+        "foo%F0%28%8C%28bar",
+        "foo-%E4.html",
+    ] {
+        let u = Url::parse(&format!("https://example.com/{raw}")).unwrap();
+        let name = filename_from_url(&u);
+        assert_eq!(name, raw, "invalid UTF-8 segment should remain lossless");
+        assert!(!name.contains('\u{FFFD}'), "must not substitute U+FFFD");
+        assert_ne!(name, ".");
+        assert_ne!(name, "/");
+    }
 }
 
 #[test]
 fn test_validate_url_security() {
     // 1. HTTPS - Always OK
     let url = Url::parse("https://example.com").unwrap();
-    assert!(validate_url(&url, false).is_ok());
-    assert!(validate_url(&url, true).is_ok());
+    assert!(validate_url(&url, false, false).is_ok());
+    assert!(validate_url(&url, true, false).is_ok());
 
     // 2. HTTP - Blocked by default
     let url = Url::parse("http://example.com").unwrap();
-    // Default (secure) -> Error
-    match validate_url(&url, false) {
+    match validate_url(&url, false, false) {
         Err(e) => assert!(e.to_string().contains("Refusing insecure HTTP")),
-        Ok(_) => panic!("Should reject HTTP when not in insecure mode"),
+        Ok(()) => panic!("Should reject HTTP when --allow-http is not set"),
     }
-    // Insecure flag -> OK
-    assert!(validate_url(&url, true).is_ok());
+    assert!(validate_url(&url, true, false).is_ok());
 
     // 3. FTP - Always Blocked (Unsupported scheme)
     let url = Url::parse("ftp://example.com").unwrap();
-    match validate_url(&url, true) {
-        // Even with insecure flag
+    match validate_url(&url, true, false) {
         Err(e) => assert!(e.to_string().contains("Unsupported URL scheme")),
-        Ok(_) => panic!("Should reject FTP"),
+        Ok(()) => panic!("Should reject FTP"),
     }
 }
 
@@ -1009,15 +954,16 @@ fn test_content_disposition_very_long_filename() {
 
 #[test]
 fn test_content_disposition_encoding_mismatch() {
-    // Claimed UTF-8 but actual ISO-8859-1 bytes
-    // This could cause decoding issues
-    let header = "attachment; filename*=UTF-8''%E4%E5%E6"; // Invalid UTF-8 sequence
-    let result = parse_content_disposition_header(header);
-    // Should handle gracefully (replacement chars or error)
-    if let Some(filename) = result {
-        // Should not crash, may contain replacement characters
-        assert!(!filename.is_empty() || filename.contains('\u{FFFD}') || true);
-    }
+    // Claimed UTF-8 with invalid byte sequence must be rejected without U+FFFD corruption.
+    let header_only_ext = "attachment; filename*=UTF-8''%E4%E5%E6";
+    assert_eq!(parse_content_disposition_header(header_only_ext), None);
+
+    // When a plain `filename` fallback is also present, malformed `filename*` falls back to it.
+    let header_with_fallback = "attachment; filename=\"fallback.txt\"; filename*=UTF-8''%E4%E5%E6";
+    assert_eq!(
+        parse_content_disposition_header(header_with_fallback).as_deref(),
+        Some("fallback.txt")
+    );
 }
 
 #[test]
@@ -1056,7 +1002,7 @@ fn test_content_disposition_invalid_percent_encoding() {
 fn test_validate_url_javascript_scheme() {
     // JavaScript URLs should be rejected
     let url = Url::parse("javascript:alert(1)").unwrap();
-    let result = validate_url(&url, true);
+    let result = validate_url(&url, true, false);
     assert!(result.is_err(), "javascript: scheme should be rejected");
 }
 
@@ -1064,7 +1010,7 @@ fn test_validate_url_javascript_scheme() {
 fn test_validate_url_data_scheme() {
     // Data URLs should be rejected
     let url = Url::parse("data:text/html,<script>alert(1)</script>").unwrap();
-    let result = validate_url(&url, true);
+    let result = validate_url(&url, true, false);
     assert!(result.is_err(), "data: scheme should be rejected");
 }
 
@@ -1072,7 +1018,7 @@ fn test_validate_url_data_scheme() {
 fn test_validate_url_file_scheme() {
     // File URLs should be rejected (could read local files)
     let url = Url::parse("file:///etc/passwd").unwrap();
-    let result = validate_url(&url, true);
+    let result = validate_url(&url, true, false);
     assert!(result.is_err(), "file: scheme should be rejected");
 }
 
@@ -1081,7 +1027,7 @@ fn test_validate_url_dict_scheme() {
     // Dict protocol (can be used for port scanning)
     // Note: Url::parse may or may not accept this
     if let Ok(url) = Url::parse("dict://attacker.com:11211/stats") {
-        let result = validate_url(&url, true);
+        let result = validate_url(&url, true, false);
         assert!(result.is_err(), "dict: scheme should be rejected");
     }
 }
@@ -1090,7 +1036,7 @@ fn test_validate_url_dict_scheme() {
 fn test_validate_url_gopher_scheme() {
     // Gopher protocol (historical SSRF vector)
     if let Ok(url) = Url::parse("gopher://attacker.com:25/_HELO%20localhost") {
-        let result = validate_url(&url, true);
+        let result = validate_url(&url, true, false);
         assert!(result.is_err(), "gopher: scheme should be rejected");
     }
 }
@@ -1510,8 +1456,8 @@ fn test_temp_filename_determinism() {
     let url = Url::parse("https://example.com/file.zip").unwrap();
     let parent = std::env::temp_dir();
 
-    let name1 = generate_deterministic_temp_filename(&url, "file.zip", &parent, 16, false);
-    let name2 = generate_deterministic_temp_filename(&url, "file.zip", &parent, 16, false);
+    let name1 = generate_deterministic_temp_filename(&url, "file.zip", &parent, 16, false, false);
+    let name2 = generate_deterministic_temp_filename(&url, "file.zip", &parent, 16, false, false);
 
     assert_eq!(name1, name2, "Same inputs should produce same temp filename");
 }
@@ -1523,8 +1469,8 @@ fn test_temp_filename_uniqueness() {
     let url2 = Url::parse("https://example.com/file2.zip").unwrap();
     let parent = std::env::temp_dir();
 
-    let name1 = generate_deterministic_temp_filename(&url1, "file1.zip", &parent, 16, false);
-    let name2 = generate_deterministic_temp_filename(&url2, "file2.zip", &parent, 16, false);
+    let name1 = generate_deterministic_temp_filename(&url1, "file1.zip", &parent, 16, false, false);
+    let name2 = generate_deterministic_temp_filename(&url2, "file2.zip", &parent, 16, false, false);
 
     assert_ne!(name1, name2, "Different URLs should produce different temp filenames");
 }
@@ -1535,11 +1481,15 @@ fn test_temp_filename_is_hidden() {
     let url = Url::parse("https://example.com/file.zip").unwrap();
     let parent = std::env::temp_dir();
 
-    let name = generate_deterministic_temp_filename(&url, "file.zip", &parent, 16, false);
+    let name = generate_deterministic_temp_filename(&url, "file.zip", &parent, 16, false, false);
     let filename = name.file_name().unwrap().to_str().unwrap();
 
     assert!(filename.starts_with('.'), "Temp file should be hidden (start with dot)");
-    assert!(filename.ends_with(".tmp"), "Temp file should have .tmp extension");
+    assert_eq!(
+        Path::new(filename).extension().and_then(|e| e.to_str()),
+        Some("tmp"),
+        "Temp file should have .tmp extension"
+    );
 }
 
 #[test]
@@ -1569,17 +1519,9 @@ fn test_idn_homograph_punycode() {
 fn test_openat2_security_linux() {
     use std::os::unix::fs::symlink;
 
-    // Create unique filenames for the test to prevent collisions
-    let time_num =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-
-    let temp_dir = std::env::temp_dir();
-    let target_file = temp_dir.join(format!("secure_file_{}.txt", time_num));
-    let symlink_file = temp_dir.join(format!("symlink_{}.txt", time_num));
-
-    // Ensure clean state
-    let _ = std::fs::remove_file(&target_file);
-    let _ = std::fs::remove_file(&symlink_file);
+    let temp_dir = tempfile::tempdir().expect("Failed to create private tempdir");
+    let target_file = temp_dir.path().join("secure_file.txt");
+    let symlink_file = temp_dir.path().join("symlink.txt");
 
     // Create a malicious symlink pointing to /dev/null
     symlink("/dev/null", &symlink_file).expect("Failed to create test symlink");
@@ -1615,10 +1557,6 @@ fn test_openat2_security_linux() {
         "open_for_read did not return ELOOP on symlink. Got: {}",
         read_err
     );
-
-    // Cleanup
-    let _ = std::fs::remove_file(&target_file);
-    let _ = std::fs::remove_file(&symlink_file);
 }
 
 // =============================================================================
@@ -1828,8 +1766,8 @@ fn test_canonicalize_url_path_and_temp_filename() {
     let u2 = Url::parse("https://example.com//a///b//file.zip").unwrap();
     let parent = Path::new(".");
     assert_eq!(
-        generate_deterministic_temp_filename(&u1, "file.zip", parent, 16, false),
-        generate_deterministic_temp_filename(&u2, "file.zip", parent, 16, false)
+        generate_deterministic_temp_filename(&u1, "file.zip", parent, 16, false, false),
+        generate_deterministic_temp_filename(&u2, "file.zip", parent, 16, false, false)
     );
 }
 
@@ -2044,9 +1982,7 @@ fn test_evaluate_local_target_decisions() {
         Some(&out_info),
         None,
         &args,
-        Some(200),
-        None,
-        None,
+        TargetEvalMeta { expected_length: Some(200), ..Default::default() },
         &mut cache,
     );
     assert!(matches!(
@@ -2061,9 +1997,7 @@ fn test_evaluate_local_target_decisions() {
         Some(&out_info),
         None,
         &args,
-        Some(100),
-        None,
-        None,
+        TargetEvalMeta { expected_length: Some(100), ..Default::default() },
         &mut cache,
     )
     .unwrap();
@@ -2078,9 +2012,7 @@ fn test_evaluate_local_target_decisions() {
         Some(&out_info),
         None,
         &args_resume,
-        Some(200),
-        None,
-        None,
+        TargetEvalMeta { expected_length: Some(200), ..Default::default() },
         &mut cache,
     )
     .unwrap();
@@ -2095,9 +2027,7 @@ fn test_evaluate_local_target_decisions() {
         Some(&out_info),
         None,
         &args_ow,
-        Some(100),
-        None,
-        None,
+        TargetEvalMeta { expected_length: Some(100), ..Default::default() },
         &mut cache,
     )
     .unwrap();
@@ -2110,9 +2040,7 @@ fn test_evaluate_local_target_decisions() {
         Some(&out_info),
         None,
         &args_resume,
-        Some(50),
-        None,
-        None,
+        TargetEvalMeta { expected_length: Some(50), ..Default::default() },
         &mut cache,
     )
     .unwrap();
@@ -2160,9 +2088,11 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
             Some(&complete_info),
             None,
             &args_ow_n,
-            Some(833),
-            Some(lm),
-            None,
+            TargetEvalMeta {
+                expected_length: Some(833),
+                last_modified: Some(lm),
+                ..Default::default()
+            },
             &mut cache,
         )
         .unwrap();
@@ -2179,9 +2109,11 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
         Some(&complete_info),
         None,
         &args_ow_n,
-        Some(833),
-        Some(server_lm_newer),
-        None,
+        TargetEvalMeta {
+            expected_length: Some(833),
+            last_modified: Some(server_lm_newer),
+            ..Default::default()
+        },
         &mut cache,
     )
     .unwrap();
@@ -2194,9 +2126,11 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
         Some(&partial_info),
         None,
         &args_ow_n,
-        Some(833),
-        Some(server_lm_same),
-        None,
+        TargetEvalMeta {
+            expected_length: Some(833),
+            last_modified: Some(server_lm_same),
+            ..Default::default()
+        },
         &mut cache,
     )
     .unwrap();
@@ -2209,9 +2143,7 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
         Some(&complete_info),
         None,
         &args_ow_n,
-        Some(833),
-        None,
-        None,
+        TargetEvalMeta { expected_length: Some(833), ..Default::default() },
         &mut cache,
     )
     .unwrap();
@@ -2226,9 +2158,7 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
         Some(&complete_info),
         None,
         &args_no_ims,
-        None,
-        Some(server_lm_same),
-        None,
+        TargetEvalMeta { last_modified: Some(server_lm_same), ..Default::default() },
         &mut cache,
     )
     .unwrap();
@@ -2245,9 +2175,11 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
         Some(&complete_info),
         None,
         &args_ow_n_c,
-        Some(833),
-        Some(server_lm_same),
-        None,
+        TargetEvalMeta {
+            expected_length: Some(833),
+            last_modified: Some(server_lm_same),
+            ..Default::default()
+        },
         &mut cache,
     )
     .unwrap();
@@ -2263,9 +2195,11 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
         Some(&partial_info),
         None,
         &args_ow_n_c,
-        Some(833),
-        Some(server_lm_same),
-        None,
+        TargetEvalMeta {
+            expected_length: Some(833),
+            last_modified: Some(server_lm_same),
+            ..Default::default()
+        },
         &mut cache,
     )
     .unwrap();
@@ -2281,9 +2215,11 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
         None,
         Some(&partial_info),
         &args_ow_n_c,
-        Some(833),
-        Some(server_lm_same),
-        None,
+        TargetEvalMeta {
+            expected_length: Some(833),
+            last_modified: Some(server_lm_same),
+            ..Default::default()
+        },
         &mut cache,
     )
     .unwrap();
@@ -2299,9 +2235,11 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
         Some(&complete_info),
         None,
         &args_ow_n_c,
-        Some(833),
-        Some(server_lm_newer),
-        None,
+        TargetEvalMeta {
+            expected_length: Some(833),
+            last_modified: Some(server_lm_newer),
+            ..Default::default()
+        },
         &mut cache,
     )
     .unwrap();
@@ -2330,9 +2268,11 @@ fn test_evaluate_local_target_overwrite_with_newer_and_continue() {
         None,
         Some(&full_temp_info),
         &args_temp_finalize,
-        Some(payload.len() as u64),
-        Some(server_lm_same),
-        None,
+        TargetEvalMeta {
+            expected_length: Some(payload.len() as u64),
+            last_modified: Some(server_lm_same),
+            ..Default::default()
+        },
         &mut cache,
     )
     .unwrap();
@@ -2654,17 +2594,15 @@ fn test_cafile_cli_parsing() {
     assert_eq!(parsed.cafile.as_deref(), Some("/tmp/my-ca.pem"));
     assert!(!parsed.insecure);
 
-    // --cafile does not conflict with --insecure
-    let parsed_insecure = Args::try_parse_from([
+    // --cafile conflicts with --insecure
+    Args::try_parse_from([
         "rget",
         "--cafile",
         "/tmp/my-ca.pem",
         "--insecure",
         "https://server-a.test/file.bin",
     ])
-    .expect("--cafile with --insecure should parse");
-    assert_eq!(parsed_insecure.cafile.as_deref(), Some("/tmp/my-ca.pem"));
-    assert!(parsed_insecure.insecure);
+    .expect_err("--cafile with --insecure must conflict");
 }
 
 #[test]
@@ -2680,7 +2618,7 @@ fn test_cafile_verifies_only_specified_ca_and_enforces_hostname() {
     let client_config = Arc::new(build_tls_config(&args).unwrap().expect("TLS config expected"));
 
     // reqwest client builds cleanly with the preconfigured --cafile TLS config
-    build_client(&args, None, &Some((*client_config).clone())).unwrap();
+    build_client(&args, None, Some(client_config.as_ref())).unwrap();
 
     // Server A (signed by CA A) succeeds for matching hostname
     let srv_a = make_test_server_config(TEST_SRV_A_CERT_PEM, TEST_SRV_A_KEY_PEM, None);
@@ -2699,9 +2637,9 @@ fn test_cafile_verifies_only_specified_ca_and_enforces_hostname() {
         .expect_err("cert signed by CA not in --cafile must be rejected");
     assert!(matches!(untrusted_err, rustls::Error::InvalidCertificate(_)));
 
-    // Plain HTTP is still refused unless --insecure is passed
+    // Plain HTTP is refused unless --allow-http is passed
     let http_url = Url::parse("http://server-a.test/file.bin").unwrap();
-    let url_err = validate_url(&http_url, args.insecure).unwrap_err();
+    let url_err = validate_url(&http_url, args.allow_http, args.debug_secrets).unwrap_err();
     assert!(matches!(
         url_err.downcast_ref::<PermanentError>(),
         Some(PermanentError::InsecureUrl(_))
@@ -2757,14 +2695,17 @@ fn test_cafile_with_mtls_client_cert() {
 }
 
 #[test]
-fn test_cafile_with_insecure_returns_none() {
+fn test_cafile_with_insecure_is_rejected() {
     ensure_crypto_provider();
     let mut args = make_args();
     args.insecure = true;
     args.cafile = Some("/nonexistent/ca.pem".to_string());
 
-    let tls_config = build_tls_config(&args).unwrap();
-    assert!(tls_config.is_none());
+    let err = build_tls_config(&args).expect_err("--insecure with --cafile must be rejected");
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::InvalidArguments(_))
+    ));
 }
 
 #[test]
@@ -2776,20 +2717,29 @@ fn test_cafile_error_cases_and_partial_bundle() {
     let mut args = make_args();
     args.cafile = Some(dir.path().join("missing.pem").to_str().unwrap().to_string());
     let err = build_tls_config(&args).unwrap_err();
-    assert!(matches!(err.downcast_ref::<PermanentError>(), Some(PermanentError::CaFileError(_))));
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::CaFileError { .. })
+    ));
     assert!(is_permanent_error(&err));
 
     // 2. Directory path instead of file
     args.cafile = Some(dir.path().to_str().unwrap().to_string());
     let err = build_tls_config(&args).unwrap_err();
-    assert!(matches!(err.downcast_ref::<PermanentError>(), Some(PermanentError::CaFileError(_))));
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::CaFileError { .. })
+    ));
 
     // 3. Empty file (no certificates)
     let empty_path = dir.path().join("empty.pem");
     std::fs::write(&empty_path, "# just a comment\n").unwrap();
     args.cafile = Some(empty_path.to_str().unwrap().to_string());
     let err = build_tls_config(&args).unwrap_err();
-    assert!(matches!(err.downcast_ref::<PermanentError>(), Some(PermanentError::CaFileError(_))));
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::CaFileError { .. })
+    ));
 
     // 4. Malformed PEM base64
     let bad_pem_path = dir.path().join("bad_pem.pem");
@@ -2800,7 +2750,10 @@ fn test_cafile_error_cases_and_partial_bundle() {
     .unwrap();
     args.cafile = Some(bad_pem_path.to_str().unwrap().to_string());
     let err = build_tls_config(&args).unwrap_err();
-    assert!(matches!(err.downcast_ref::<PermanentError>(), Some(PermanentError::CaFileError(_))));
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::CaFileError { .. })
+    ));
 
     // 5. Valid PEM base64 but invalid DER X.509 certificate
     let bad_der_pem = "-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n";
@@ -2808,7 +2761,10 @@ fn test_cafile_error_cases_and_partial_bundle() {
     std::fs::write(&bad_der_path, bad_der_pem).unwrap();
     args.cafile = Some(bad_der_path.to_str().unwrap().to_string());
     let err = build_tls_config(&args).unwrap_err();
-    assert!(matches!(err.downcast_ref::<PermanentError>(), Some(PermanentError::CaFileError(_))));
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::CaFileError { .. })
+    ));
 
     // 6. Bundle with 1 valid cert + 1 unparsable DER cert succeeds using the valid cert
     let mixed_path = dir.path().join("mixed.pem");
@@ -2895,16 +2851,17 @@ fn test_tls12_and_tls13_protocol_enforcement() {
     build_tls_config(&args).expect_err("setting both tls12 and tls13 must fail");
 
     // --insecure mode builds cleanly with --tls12 and --tls13
+    args.cafile = None;
     args.insecure = true;
     args.tls12 = true;
     args.tls13 = false;
-    build_client(&args, None, &None).expect("--insecure --tls12 client should build");
+    build_client(&args, None, None).expect("--insecure --tls12 client should build");
     args.tls12 = false;
     args.tls13 = true;
-    build_client(&args, None, &None).expect("--insecure --tls13 client should build");
+    build_client(&args, None, None).expect("--insecure --tls13 client should build");
     args.tls12 = true;
     args.tls13 = true;
-    build_client(&args, None, &None).expect_err("--insecure with both flags must fail");
+    build_client(&args, None, None).expect_err("--insecure with both flags must fail");
 }
 
 #[test]
@@ -2978,7 +2935,7 @@ async fn test_http_version_alpn_and_client_build() {
     // Default negotiates h2 with http/1.1 fallback
     let default_cfg = build_tls_config(&args).unwrap().expect("TLS config expected");
     assert_eq!(default_cfg.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-    build_client(&args, None, &Some(default_cfg.clone())).expect("default client should build");
+    build_client(&args, None, Some(&default_cfg)).expect("default client should build");
     let default_arc = Arc::new(default_cfg);
     assert_eq!(
         run_in_memory_tls_handshake_alpn(default_arc.clone(), srv_h2_h1.clone(), "server-a.test")
@@ -2997,7 +2954,7 @@ async fn test_http_version_alpn_and_client_build() {
     args.http1_1 = true;
     let h1_cfg = build_tls_config(&args).unwrap().expect("TLS config expected");
     assert_eq!(h1_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
-    build_client(&args, None, &Some(h1_cfg.clone())).expect("--http1.1 client should build");
+    build_client(&args, None, Some(&h1_cfg)).expect("--http1.1 client should build");
     assert_eq!(
         run_in_memory_tls_handshake_alpn(Arc::new(h1_cfg), srv_h2_h1.clone(), "server-a.test")
             .unwrap()
@@ -3010,7 +2967,7 @@ async fn test_http_version_alpn_and_client_build() {
     args.http2 = true;
     let h2_cfg = build_tls_config(&args).unwrap().expect("TLS config expected");
     assert_eq!(h2_cfg.alpn_protocols, vec![b"h2".to_vec()]);
-    build_client(&args, None, &Some(h2_cfg.clone())).expect("--http2 client should build");
+    build_client(&args, None, Some(&h2_cfg)).expect("--http2 client should build");
     let h2_arc = Arc::new(h2_cfg);
     assert_eq!(
         run_in_memory_tls_handshake_alpn(h2_arc.clone(), srv_h2_h1, "server-a.test")
@@ -3026,7 +2983,7 @@ async fn test_http_version_alpn_and_client_build() {
     args.http3 = true;
     let h3_cfg = build_tls_config(&args).unwrap().expect("TLS config expected");
     assert_eq!(h3_cfg.alpn_protocols, vec![b"h3".to_vec()]);
-    build_client(&args, None, &Some(h3_cfg.clone())).expect("--http3 client should build");
+    build_client(&args, None, Some(&h3_cfg)).expect("--http3 client should build");
     assert_eq!(
         run_in_memory_tls_handshake_alpn(Arc::new(h3_cfg.clone()), srv_h3, "server-a.test")
             .unwrap()
@@ -3053,6 +3010,7 @@ async fn test_http_version_alpn_and_client_build() {
     args.http2 = false;
 
     // --insecure mode builds cleanly for all HTTP versions
+    args.cafile = None;
     args.insecure = true;
     for (h1, h2, h3) in
         [(false, false, false), (true, false, false), (false, true, false), (false, false, true)]
@@ -3060,7 +3018,7 @@ async fn test_http_version_alpn_and_client_build() {
         args.http1_1 = h1;
         args.http2 = h2;
         args.http3 = h3;
-        build_client(&args, None, &None).expect("--insecure client should build");
+        build_client(&args, None, None).expect("--insecure client should build");
     }
 }
 
@@ -3203,7 +3161,7 @@ async fn test_resolve_redirect_flags_end_to_end() {
 
     let base_args = |max_redirects, no_redirect, same_host_redirect| {
         let mut a = make_args();
-        a.insecure = true;
+        a.allow_http = true;
         a.no_proxy = true;
         a.disable_hsts = true;
         a.max_redirects = max_redirects;
@@ -3212,104 +3170,69 @@ async fn test_resolve_redirect_flags_end_to_end() {
         a
     };
 
-    let mut hsts = HstsMap::new();
-    let mut cache = HashMap::new();
-    let mut rl = RateLimitTracker::default();
+    ensure_crypto_provider();
+    let tls_cfg = build_tls_config(&base_args(MAX_REDIRECTS, false, false)).unwrap().map(Arc::new);
+    let mut ctx =
+        DownloadContext::new(Arc::new(std::sync::Mutex::new(HstsMap::new())), tls_cfg, None);
 
     // --max-redirects 2 follows hop1 -> hop2 -> final
     let url = Url::parse(&format!("http://127.0.0.1:{port}/hop1")).unwrap();
     let a = base_args(2, false, false);
-    let resolved = resolve_final_url_and_client(
-        url.clone(),
-        &a,
-        &mut cache,
-        &mut hsts,
-        &None,
-        None,
-        None,
-        None,
-        &mut rl,
-    )
-    .await
-    .expect("2 redirects should succeed");
+    let resolved = resolve_final_url_and_client(url.clone(), &a, &mut ctx, None, None)
+        .await
+        .expect("2 redirects should succeed");
     assert_eq!(resolved.final_url.path(), "/final");
 
     // --max-redirects 1 stops at hop2 with TooManyRedirects(1)
-    cache.clear();
+    ctx.clear_clients();
     let a = base_args(1, false, false);
-    let err = resolve_final_url_and_client(
-        url.clone(),
-        &a,
-        &mut cache,
-        &mut hsts,
-        &None,
-        None,
-        None,
-        None,
-        &mut rl,
-    )
-    .await
-    .err()
-    .expect("1 redirect cap should fail");
+    let err = resolve_final_url_and_client(url.clone(), &a, &mut ctx, None, None)
+        .await
+        .err()
+        .expect("1 redirect cap should fail");
     assert!(matches!(
         err.downcast_ref::<PermanentError>(),
         Some(PermanentError::TooManyRedirects(1))
     ));
 
     // --max-redirects 0 allows non-redirect /final, rejects /hop1
-    cache.clear();
+    ctx.clear_clients();
     let a = base_args(0, false, false);
     let final_url = Url::parse(&format!("http://127.0.0.1:{port}/final")).unwrap();
-    let resolved = resolve_final_url_and_client(
-        final_url, &a, &mut cache, &mut hsts, &None, None, None, None, &mut rl,
-    )
-    .await
-    .expect("--max-redirects 0 must still allow direct 200");
+    let resolved = resolve_final_url_and_client(final_url, &a, &mut ctx, None, None)
+        .await
+        .expect("--max-redirects 0 must still allow direct 200");
     assert_eq!(resolved.final_url.path(), "/final");
 
-    let err = resolve_final_url_and_client(
-        url.clone(),
-        &a,
-        &mut cache,
-        &mut hsts,
-        &None,
-        None,
-        None,
-        None,
-        &mut rl,
-    )
-    .await
-    .err()
-    .expect("--max-redirects 0 must reject 302");
+    let err = resolve_final_url_and_client(url.clone(), &a, &mut ctx, None, None)
+        .await
+        .err()
+        .expect("--max-redirects 0 must reject 302");
     assert!(matches!(
         err.downcast_ref::<PermanentError>(),
         Some(PermanentError::TooManyRedirects(0))
     ));
 
     // --no-redirect rejects /hop1 with RedirectDisallowed
-    cache.clear();
+    ctx.clear_clients();
     let a = base_args(MAX_REDIRECTS, true, false);
-    let err = resolve_final_url_and_client(
-        url, &a, &mut cache, &mut hsts, &None, None, None, None, &mut rl,
-    )
-    .await
-    .err()
-    .expect("--no-redirect must reject 302");
+    let err = resolve_final_url_and_client(url, &a, &mut ctx, None, None)
+        .await
+        .err()
+        .expect("--no-redirect must reject 302");
     assert!(matches!(
         err.downcast_ref::<PermanentError>(),
         Some(PermanentError::RedirectDisallowed { status: 302, .. })
     ));
 
     // --same-host-redirect blocks /cross to 127.0.0.2
-    cache.clear();
+    ctx.clear_clients();
     let cross_url = Url::parse(&format!("http://127.0.0.1:{port}/cross")).unwrap();
     let a = base_args(MAX_REDIRECTS, false, true);
-    let err = resolve_final_url_and_client(
-        cross_url, &a, &mut cache, &mut hsts, &None, None, None, None, &mut rl,
-    )
-    .await
-    .err()
-    .expect("--same-host-redirect must block cross-host redirect");
+    let err = resolve_final_url_and_client(cross_url, &a, &mut ctx, None, None)
+        .await
+        .err()
+        .expect("--same-host-redirect must block cross-host redirect");
     assert!(matches!(
         err.downcast_ref::<PermanentError>(),
         Some(PermanentError::CrossHostRedirect { status: 302, .. })
@@ -3361,7 +3284,10 @@ fn test_netrc_loading_permissions_and_auth_resolution() {
     // Overly permissive mode must be rejected
     std::fs::set_permissions(&netrc_path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let err = load_netrc_from_path(&netrc_path, false).unwrap_err();
-    assert!(matches!(err.downcast_ref::<PermanentError>(), Some(PermanentError::NetrcError(_))));
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::NetrcError { .. })
+    ));
     assert!(is_permanent_error(&err));
 
     // Symlink must be rejected
@@ -3369,7 +3295,10 @@ fn test_netrc_loading_permissions_and_auth_resolution() {
     std::os::unix::fs::symlink(&netrc_path, &link_path).unwrap();
     std::fs::set_permissions(&netrc_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let err = load_netrc_from_path(&link_path, false).unwrap_err();
-    assert!(matches!(err.downcast_ref::<PermanentError>(), Some(PermanentError::NetrcError(_))));
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::NetrcError { .. })
+    ));
 
     // Proper 0600 file loads cleanly, including `passwd` alias
     let loaded = load_netrc_from_path(&netrc_path, false).expect("0600 netrc should load");
@@ -3452,29 +3381,23 @@ async fn test_netrc_sends_auth_same_host_and_strips_on_redirect() {
     });
 
     let mut args = make_args();
-    args.insecure = true;
+    args.allow_http = true;
     args.no_proxy = true;
     args.disable_hsts = true;
     args.netrc_file = Some(netrc_path.to_str().unwrap().to_string());
 
     let url = Url::parse(&format!("http://127.0.0.1:{port}/ok")).unwrap();
     let scope = CredentialScope::from_url(&url);
-    let mut cache = HashMap::new();
-    let mut hsts = HstsMap::new();
-    let mut rl = RateLimitTracker::default();
-    resolve_final_url_and_client(
-        url,
-        &args,
-        &mut cache,
-        &mut hsts,
-        &None,
-        scope.as_ref(),
-        Some(&loaded),
-        None,
-        &mut rl,
-    )
-    .await
-    .expect("same-host request with netrc should succeed");
+    ensure_crypto_provider();
+    let tls_cfg = build_tls_config(&args).unwrap().map(Arc::new);
+    let mut ctx = DownloadContext::new(
+        Arc::new(std::sync::Mutex::new(HstsMap::new())),
+        tls_cfg,
+        Some(Arc::new(loaded.clone())),
+    );
+    resolve_final_url_and_client(url, &args, &mut ctx, scope.as_ref(), None)
+        .await
+        .expect("same-host request with netrc should succeed");
 
     let recorded = seen_auth.lock().unwrap().clone();
     assert_eq!(recorded.len(), 1);
@@ -3593,69 +3516,36 @@ async fn test_etag_mid_download_if_none_match_and_restart() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut args = make_args();
-    args.insecure = true;
+    args.allow_http = true;
     args.no_proxy = true;
     args.disable_hsts = true;
     args.resume = true;
 
-    let mut cache = HashMap::new();
-    let mut hsts = HstsMap::new();
-    let mut rl = RateLimitTracker::default();
-    let mut dir_cache = DirCache::default();
+    ensure_crypto_provider();
+    let tls_cfg = build_tls_config(&args).unwrap().map(Arc::new);
+    let mut ctx =
+        DownloadContext::new(Arc::new(std::sync::Mutex::new(HstsMap::new())), tls_cfg, None);
 
     // Case 1: unchanged file via HEAD If-None-Match -> 304, then GET Range + If-Range -> 206
     let file_unchanged = dir.path().join("unchanged.bin");
     std::fs::write(&file_unchanged, b"01234").unwrap();
     args.output = Some(file_unchanged.to_str().unwrap().to_string());
+    let args_arc = Arc::new(args.clone());
     let url_unchanged = Url::parse(&format!("http://127.0.0.1:{port}/unchanged")).unwrap();
-    let resolved = resolve_final_url_and_client(
-        url_unchanged,
-        &args,
-        &mut cache,
-        &mut hsts,
-        &None,
-        None,
-        None,
-        Some("\"v1\""),
-        &mut rl,
-    )
-    .await
-    .expect("HEAD 304 for matching ETag must succeed");
+    let resolved =
+        resolve_final_url_and_client(url_unchanged, &args_arc, &mut ctx, None, Some("\"v1\""))
+            .await
+            .expect("HEAD 304 for matching ETag must succeed");
     assert_eq!(resolved.etag.as_deref(), Some("\"v1\""));
 
-    let mut expected_etag = Some("\"v1\"".to_string());
-    let mut used = HashMap::new();
-    let mut pinned = None;
-    let mut dest_touched = true;
-    download_file(
-        &resolved.client,
-        &resolved.final_url,
-        resolved.prefetched_get,
-        &args,
-        resolved.content_length,
-        resolved.content_disposition.as_deref(),
-        resolved.last_modified.as_deref(),
-        resolved.etag.as_deref(),
-        resolved.head_failed,
-        resolved.redirect_scope,
-        resolved.redirect_count,
-        &mut expected_etag,
-        &mut cache,
-        &mut hsts,
-        &None,
-        None,
-        &mut used,
-        None,
-        None,
-        &mut dir_cache,
-        &mut pinned,
-        &mut dest_touched,
-        false,
-        None,
-        &mut rl,
-    )
-    .await
-    .expect("resumed download with unchanged ETag should succeed");
+    let mut state = DownloadAttemptState {
+        expected_etag: Some("\"v1\"".to_string()),
+        resolved_output: None,
+        dest_touched: true,
+    };
+    download_file(resolved, &args_arc, DownloadOverrides::default(), &mut state, &mut ctx, None)
+        .await
+        .expect("resumed download with unchanged ETag should succeed");
 
     assert_eq!(std::fs::read(&file_unchanged).unwrap(), b"0123456789");
     assert_eq!(seen_head_inm.lock().unwrap().as_slice(), &[Some("\"v1\"".to_string())]);
@@ -3665,56 +3555,23 @@ async fn test_etag_mid_download_if_none_match_and_restart() {
     let file_changed = dir.path().join("changed.bin");
     std::fs::write(&file_changed, b"AAAA").unwrap();
     args.output = Some(file_changed.to_str().unwrap().to_string());
+    let args_arc = Arc::new(args);
     let url_changed = Url::parse(&format!("http://127.0.0.1:{port}/changed")).unwrap();
-    let resolved = resolve_final_url_and_client(
-        url_changed,
-        &args,
-        &mut cache,
-        &mut hsts,
-        &None,
-        None,
-        None,
-        Some("\"v1\""),
-        &mut rl,
-    )
-    .await
-    .unwrap();
-    let mut expected_etag = Some("\"v1\"".to_string());
-    let mut used = HashMap::new();
-    let mut pinned = None;
-    let mut dest_touched = true;
-    download_file(
-        &resolved.client,
-        &resolved.final_url,
-        resolved.prefetched_get,
-        &args,
-        resolved.content_length,
-        resolved.content_disposition.as_deref(),
-        resolved.last_modified.as_deref(),
-        resolved.etag.as_deref(),
-        resolved.head_failed,
-        resolved.redirect_scope,
-        resolved.redirect_count,
-        &mut expected_etag,
-        &mut cache,
-        &mut hsts,
-        &None,
-        None,
-        &mut used,
-        None,
-        None,
-        &mut dir_cache,
-        &mut pinned,
-        &mut dest_touched,
-        false,
-        None,
-        &mut rl,
-    )
-    .await
-    .expect("ETag mismatch on 206 must restart from byte 0");
+    let resolved =
+        resolve_final_url_and_client(url_changed, &args_arc, &mut ctx, None, Some("\"v1\""))
+            .await
+            .unwrap();
+    let mut state = DownloadAttemptState {
+        expected_etag: Some("\"v1\"".to_string()),
+        resolved_output: None,
+        dest_touched: true,
+    };
+    download_file(resolved, &args_arc, DownloadOverrides::default(), &mut state, &mut ctx, None)
+        .await
+        .expect("ETag mismatch on 206 must restart from byte 0");
 
     assert_eq!(std::fs::read(&file_changed).unwrap(), b"NEWDATA!");
-    assert_eq!(expected_etag.as_deref(), Some("\"v2\""));
+    assert_eq!(state.expected_etag.as_deref(), Some("\"v2\""));
     assert_eq!(changed_get_count.load(Ordering::SeqCst), 2);
 
     server.abort();
@@ -3996,7 +3853,7 @@ async fn test_parallel_downloads_per_domain_limit_ignores_ports() {
     // 1. max_concurrent=2, max_concurrent_per_domain=1: both URLs share 127.0.0.1 on different ports
     let dir1 = tempfile::tempdir().unwrap();
     let mut args = make_args();
-    args.insecure = true;
+    args.allow_http = true;
     args.no_proxy = true;
     args.disable_hsts = true;
     args.max_concurrent = 2;
@@ -4046,7 +3903,7 @@ fn test_classify_exit_codes() {
     let cli_err: anyhow::Error = PermanentError::InvalidArguments("bad".to_string()).into();
     assert_eq!(classify_exit_code(&cli_err), EXIT_CLI_OR_CONFIG);
     assert_eq!(classify_exit_code(&cli_err), 2);
-    let netrc_err: anyhow::Error = PermanentError::NetrcError("bad".to_string()).into();
+    let netrc_err: anyhow::Error = PermanentError::netrc("bad", None).into();
     assert_eq!(classify_exit_code(&netrc_err), 2);
     let url_err: anyhow::Error = PermanentError::InsecureUrl("http://a".to_string()).into();
     assert_eq!(classify_exit_code(&url_err), 2);
@@ -4087,12 +3944,12 @@ fn test_classify_exit_codes() {
         rustls::Error::InvalidCertificate(rustls::CertificateError::Expired).into();
     assert_eq!(classify_exit_code(&cert_err), EXIT_TLS_CERT_VERIFY);
     assert_eq!(classify_exit_code(&cert_err), 60);
-    let ca_err: anyhow::Error = PermanentError::CaFileError("bad ca".to_string()).into();
+    let ca_err: anyhow::Error = PermanentError::ca_file("bad ca", None).into();
     assert_eq!(classify_exit_code(&ca_err), 60);
     let hs_err: anyhow::Error = rustls::Error::NoApplicationProtocol.into();
     assert_eq!(classify_exit_code(&hs_err), EXIT_TLS_HANDSHAKE);
     assert_eq!(classify_exit_code(&hs_err), 35);
-    let cert_key_err: anyhow::Error = PermanentError::ClientCertError("bad key".to_string()).into();
+    let cert_key_err: anyhow::Error = PermanentError::client_cert("bad key", None).into();
     assert_eq!(classify_exit_code(&cert_key_err), 35);
 
     // 22: auth failure (401, 407) vs 40: 4xx vs 50: 5xx
@@ -4184,7 +4041,7 @@ async fn test_run_with_args_preserves_exit_codes() {
 
     for (path, expected_code) in [("/401", 22u8), ("/404", 40u8), ("/503", 50u8)] {
         let mut args = make_args();
-        args.insecure = true;
+        args.allow_http = true;
         args.no_proxy = true;
         args.disable_hsts = true;
         args.retries = 1;
@@ -4278,9 +4135,7 @@ fn test_evaluate_local_target_rejects_foreign_temp_owner() {
         None,
         Some(&foreign_temp),
         &args,
-        Some(7),
-        None,
-        None,
+        TargetEvalMeta { expected_length: Some(7), ..Default::default() },
         &mut cache,
     )
     .expect_err("foreign-owned preexisting temp file must be rejected");
@@ -4301,9 +4156,7 @@ fn test_evaluate_local_target_rejects_foreign_temp_owner() {
         None,
         Some(&foreign_temp),
         &args,
-        Some(7),
-        None,
-        None,
+        TargetEvalMeta { expected_length: Some(7), ..Default::default() },
         &mut cache,
     )
     .unwrap();
@@ -4350,9 +4203,11 @@ fn test_overwrite_c_n_temp_resumes_partial_temp_with_existing_output() {
         Some(&old_complete),
         Some(&partial_temp),
         &args,
-        Some(900),
-        Some(new_lm),
-        None,
+        TargetEvalMeta {
+            expected_length: Some(900),
+            last_modified: Some(new_lm),
+            ..Default::default()
+        },
         &mut cache,
     )
     .unwrap();
@@ -4368,9 +4223,7 @@ fn test_overwrite_c_n_temp_resumes_partial_temp_with_existing_output() {
         Some(&old_complete),
         Some(&partial_temp),
         &args,
-        Some(900),
-        None,
-        None,
+        TargetEvalMeta { expected_length: Some(900), ..Default::default() },
         &mut cache,
     )
     .unwrap();
@@ -4436,7 +4289,7 @@ async fn test_get_redirect_followed_and_max_redirects_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let mut hsts = HstsMap::new();
     let mut args = make_args();
-    args.insecure = true;
+    args.allow_http = true;
     args.no_proxy = true;
     args.disable_hsts = true;
     args.output_dir = Some(dir.path().to_str().unwrap().to_string());
@@ -4512,7 +4365,7 @@ async fn test_get_only_cd_preserved_on_retry_and_parallel_batch_no_key_leak() {
     let dir = tempfile::tempdir().unwrap();
     let mut hsts = HstsMap::new();
     let mut args = make_args();
-    args.insecure = true;
+    args.allow_http = true;
     args.no_proxy = true;
     args.disable_hsts = true;
     args.retries = 2;
@@ -4524,7 +4377,7 @@ async fn test_get_only_cd_preserved_on_retry_and_parallel_batch_no_key_leak() {
     // 2. Parallel batch sharing /download basename with distinct GET-only CDs succeeds without key leak
     let dir2 = tempfile::tempdir().unwrap();
     let mut args2 = make_args();
-    args2.insecure = true;
+    args2.allow_http = true;
     args2.no_proxy = true;
     args2.disable_hsts = true;
     args2.max_concurrent = 2;
@@ -4591,7 +4444,7 @@ async fn test_overwrite_newer_get_only_metadata_skips_and_ims_with_continue() {
 
     let mut hsts = HstsMap::new();
     let mut args = make_args();
-    args.insecure = true;
+    args.allow_http = true;
     args.no_proxy = true;
     args.disable_hsts = true;
     args.overwrite = true;
@@ -4706,9 +4559,8 @@ async fn test_bare_overwrite_newer_replaces_atomically_preserving_old_on_truncat
     let target = dir.path().join("data.bin");
     std::fs::write(&target, b"ORIGINAL!!").unwrap();
 
-    let mut hsts = HstsMap::new();
     let mut args = make_args();
-    args.insecure = true;
+    args.allow_http = true;
     args.no_proxy = true;
     args.disable_hsts = true;
     args.overwrite = true;
@@ -4718,56 +4570,25 @@ async fn test_bare_overwrite_newer_replaces_atomically_preserving_old_on_truncat
     // Wait: first call fails with truncated body; use direct single-attempt via args.retries = 1 on a 1-shot test!
     args.output_dir = Some(dir.path().to_str().unwrap().to_string());
     args.urls = vec![format!("http://127.0.0.1:{port}/data.bin")];
+    let args_arc = Arc::new(args);
 
     // Run a single attempt (no retry) so we can inspect the original file right after truncation!
-    let mut client_cache = HashMap::new();
-    let mut used = HashMap::new();
-    let mut dir_cache = DirCache::default();
-    let mut rl = RateLimitTracker::new();
-    let mut pinned = None;
-    let mut dest_touched = false;
-    let mut expected_etag = None;
+    ensure_crypto_provider();
+    let tls_cfg = build_tls_config(&args_arc).unwrap().map(Arc::new);
+    let mut ctx =
+        DownloadContext::new(Arc::new(std::sync::Mutex::new(HstsMap::new())), tls_cfg, None);
+    let mut state = DownloadAttemptState::default();
     let url = Url::parse(&format!("http://127.0.0.1:{port}/data.bin")).unwrap();
 
-    let resolved = resolve_final_url_and_client(
-        url.clone(),
-        &args,
-        &mut client_cache,
-        &mut hsts,
-        &None,
-        None,
-        None,
-        None,
-        &mut rl,
-    )
-    .await
-    .unwrap();
+    let resolved =
+        resolve_final_url_and_client(url.clone(), &args_arc, &mut ctx, None, None).await.unwrap();
     let err = download_file(
-        &resolved.client,
-        &resolved.final_url,
-        resolved.prefetched_get,
-        &args,
-        resolved.content_length,
-        resolved.content_disposition.as_deref(),
-        resolved.last_modified.as_deref(),
-        resolved.etag.as_deref(),
-        resolved.head_failed,
-        resolved.redirect_scope,
-        resolved.redirect_count,
-        &mut expected_etag,
-        &mut client_cache,
-        &mut hsts,
-        &None,
+        resolved,
+        &args_arc,
+        DownloadOverrides::default(),
+        &mut state,
+        &mut ctx,
         None,
-        &mut used,
-        None,
-        None,
-        &mut dir_cache,
-        &mut pinned,
-        &mut dest_touched,
-        false,
-        None,
-        &mut rl,
     )
     .await;
     assert!(err.is_err(), "truncated transfer must fail");
@@ -4778,51 +4599,14 @@ async fn test_bare_overwrite_newer_replaces_atomically_preserving_old_on_truncat
     );
 
     // Second attempt succeeds and atomically replaces the file
-    let resolved2 = resolve_final_url_and_client(
-        url,
-        &args,
-        &mut client_cache,
-        &mut hsts,
-        &None,
-        None,
-        None,
-        None,
-        &mut rl,
-    )
-    .await
-    .unwrap();
-    used.clear();
-    pinned = None;
-    dest_touched = false;
-    download_file(
-        &resolved2.client,
-        &resolved2.final_url,
-        resolved2.prefetched_get,
-        &args,
-        resolved2.content_length,
-        resolved2.content_disposition.as_deref(),
-        resolved2.last_modified.as_deref(),
-        resolved2.etag.as_deref(),
-        resolved2.head_failed,
-        resolved2.redirect_scope,
-        resolved2.redirect_count,
-        &mut expected_etag,
-        &mut client_cache,
-        &mut hsts,
-        &None,
-        None,
-        &mut used,
-        None,
-        None,
-        &mut dir_cache,
-        &mut pinned,
-        &mut dest_touched,
-        false,
-        None,
-        &mut rl,
-    )
-    .await
-    .expect("complete bare --overwrite -N update should succeed");
+    let resolved2 =
+        resolve_final_url_and_client(url, &args_arc, &mut ctx, None, None).await.unwrap();
+    ctx.used_filenames.lock().unwrap().clear();
+    state.resolved_output = None;
+    state.dest_touched = false;
+    download_file(resolved2, &args_arc, DownloadOverrides::default(), &mut state, &mut ctx, None)
+        .await
+        .expect("complete bare --overwrite -N update should succeed");
     assert_eq!(std::fs::read(&target).unwrap(), b"0123456789");
 
     server.abort();
@@ -4830,29 +4614,32 @@ async fn test_bare_overwrite_newer_replaces_atomically_preserving_old_on_truncat
 
 #[tokio::test]
 async fn test_client_cache_distinguishes_trailing_dot_hosts() {
+    ensure_crypto_provider();
     let mut args = make_args();
-    args.insecure = true;
+    args.allow_http = true;
     args.no_proxy = true;
-    let mut cache: HashMap<String, Client> = HashMap::new();
+    let tls_cfg = build_tls_config(&args).unwrap();
+    let cache = std::sync::Mutex::new(ClientCache::default());
 
     let url_plain = Url::parse("http://localhost:8080/a").unwrap();
     let url_dot = Url::parse("http://localhost.:8080/b").unwrap();
 
     // Populate first entry
-    let _ = get_or_build_client_for_url(&url_plain, &args, &mut cache, &None).await;
+    let _ = get_or_build_client_for_url(&url_plain, &args, &cache, tls_cfg.as_ref()).await;
     assert!(
-        cache.contains_key("http://localhost:8080"),
+        cache.lock().unwrap().contains_key("http://localhost:8080"),
         "expected exact cache key without trailing dot"
     );
     assert!(
-        !cache.contains_key("http://localhost.:8080"),
+        !cache.lock().unwrap().contains_key("http://localhost.:8080"),
         "trailing-dot host must not collide with non-trailing-dot cache key"
     );
 
     // Resolving trailing-dot host must create a distinct cache entry (if resolver resolves it)
-    if get_or_build_client_for_url(&url_dot, &args, &mut cache, &None).await.is_ok() {
-        assert!(cache.contains_key("http://localhost.:8080"));
-        assert_eq!(cache.len(), 2);
+    if get_or_build_client_for_url(&url_dot, &args, &cache, tls_cfg.as_ref()).await.is_ok() {
+        let guard = cache.lock().unwrap();
+        assert!(guard.contains_key("http://localhost.:8080"));
+        assert_eq!(guard.len(), 2);
     }
 }
 
@@ -4886,4 +4673,302 @@ fn test_exit_code_and_proxy_wrappers_do_not_duplicate_display_chain() {
         ProxyRequestError(anyhow::Error::from(dns_io).context("Failed to send GET request")).into();
     assert_eq!(format!("{proxied:#}"), "Failed to send GET request: failed to lookup address");
     assert_eq!(classify_exit_code(&proxied), EXIT_PROXY_DNS);
+}
+
+#[test]
+fn test_debug_secrets_flag_and_redaction() {
+    let parsed = Args::try_parse_from(["rget", "--debug-secrets", "https://example.com/a"])
+        .expect("--debug-secrets should parse");
+    assert!(parsed.debug_secrets);
+
+    Args::try_parse_from(["rget", "--debug-secrets", "--quiet", "https://example.com/a"])
+        .expect_err("--debug-secrets must conflict with --quiet");
+
+    let secret_url =
+        Url::parse("https://alice:s3cr3tPass@example.com/dl?token=abc123&sig=xyz#frag").unwrap();
+
+    let redacted = redact_url(&secret_url, false);
+    assert!(!redacted.contains("s3cr3tPass"));
+    assert!(!redacted.contains("token=abc123"));
+    assert!(!redacted.contains("frag"));
+    assert!(redacted.contains("[Redacted]"));
+
+    let unredacted = redact_url(&secret_url, true);
+    assert!(unredacted.contains("s3cr3tPass"));
+    assert!(unredacted.contains("token=abc123"));
+
+    // Unparseable secret-bearing strings are redacted unless debug_secrets is enabled
+    let bad_raw = "not a url user:pw@host?secret=1";
+    assert_eq!(redact_url_str(bad_raw, false), "[Redacted]");
+    assert_eq!(redact_url_str(bad_raw, true), bad_raw);
+
+    // Header redaction
+    let set_cookie = reqwest::header::HeaderName::from_static("set-cookie");
+    let api_key = reqwest::header::HeaderName::from_static("x-api-key");
+    let content_type = reqwest::header::HeaderName::from_static("content-type");
+    let secret_val = reqwest::header::HeaderValue::from_static("session=topsecret");
+    let ct_val = reqwest::header::HeaderValue::from_static("application/octet-stream");
+
+    assert_eq!(format_header_for_debug(&set_cookie, &secret_val, false), "[Redacted]");
+    assert_eq!(format_header_for_debug(&api_key, &secret_val, false), "[Redacted]");
+    assert_eq!(format_header_for_debug(&set_cookie, &secret_val, true), "\"session=topsecret\"");
+    assert_eq!(
+        format_header_for_debug(&content_type, &ct_val, false),
+        "\"application/octet-stream\""
+    );
+
+    // Error variants redact embedded secrets unless debug_secrets is enabled
+    let http_secret = Url::parse("http://bob:hunter2@example.com/file?key=secret").unwrap();
+    let err_redacted = validate_url(&http_secret, false, false).unwrap_err();
+    let err_msg = format!("{err_redacted:#}");
+    assert!(!err_msg.contains("hunter2"));
+    assert!(!err_msg.contains("key=secret"));
+    assert!(err_msg.contains("[Redacted]"));
+
+    let err_exposed = validate_url(&http_secret, false, true).unwrap_err();
+    let exposed_msg = format!("{err_exposed:#}");
+    assert!(exposed_msg.contains("hunter2"));
+    assert!(exposed_msg.contains("key=secret"));
+}
+
+#[test]
+fn test_tls_bypass_and_allow_http_separation() {
+    let allow_http = Args::try_parse_from(["rget", "--allow-http", "http://example.com/a"])
+        .expect("--allow-http should parse");
+    assert!(allow_http.allow_http);
+    assert!(!allow_http.insecure);
+
+    let insecure_only = Args::try_parse_from(["rget", "--insecure", "https://example.com/a"])
+        .expect("--insecure should parse");
+    assert!(insecure_only.insecure);
+    assert!(!insecure_only.allow_http);
+
+    let http_url = Url::parse("http://example.com/a").unwrap();
+    assert!(validate_url(&http_url, insecure_only.allow_http, false).is_err());
+    assert!(validate_url(&http_url, allow_http.allow_http, false).is_ok());
+
+    // Known HSTS host rejects --insecure unless --disable-hsts is set (RFC 6797 §8.4)
+    let mut hsts = HstsMap::new();
+    let future_expiry = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 86_400;
+    hsts.insert(
+        "hsts.example.com".to_string(),
+        HstsEntry { expiry: future_expiry, include_subdomains: true },
+    );
+    let ctx = DownloadContext::new(Arc::new(std::sync::Mutex::new(hsts)), None, None);
+    let https_hsts_url = Url::parse("https://sub.hsts.example.com/file.bin").unwrap();
+
+    let mut args = make_args();
+    args.insecure = true;
+    let err = ctx
+        .enforce_hsts_tls_policy(&https_hsts_url, &args)
+        .expect_err("--insecure must be blocked for known HSTS host");
+    assert!(matches!(
+        err.downcast_ref::<PermanentError>(),
+        Some(PermanentError::InvalidArguments(_))
+    ));
+
+    args.disable_hsts = true;
+    ctx.enforce_hsts_tls_policy(&https_hsts_url, &args)
+        .expect("--disable-hsts explicitly overrides HSTS policy");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_fifo_rejected_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo_path = dir.path().join("pipe.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo should be available on Unix");
+    assert!(status.success(), "mkfifo failed");
+
+    let mut cache = DirCache::default();
+
+    // 1. open_file_securely rejects pre-existing FIFO when output filename is implicit
+    let mut args = make_args();
+    args.overwrite = true;
+    let err = open_file_securely(&fifo_path, &args, 0, false, &mut cache)
+        .expect_err("implicit filename must reject pre-existing FIFO");
+    assert!(err.to_string().contains("non-regular"), "got: {err:#}");
+
+    // 2. open_file_securely rejects pre-existing FIFO when --filemode is specified even with -O
+    args.output = Some(fifo_path.to_str().unwrap().to_string());
+    args.filemode = Some(0o600);
+    let err = open_file_securely(&fifo_path, &args, 0, false, &mut cache)
+        .expect_err("--filemode must reject pre-existing FIFO");
+    assert!(err.to_string().contains("--filemode"), "got: {err:#}");
+
+    // 3. open_for_read rejects FIFO immediately via O_NONBLOCK without hanging
+    let read_err =
+        open_for_read(&fifo_path, &mut cache).expect_err("open_for_read must reject FIFO");
+    assert!(
+        read_err.kind() == std::io::ErrorKind::InvalidInput
+            || read_err.raw_os_error() == Some(libc::ENXIO),
+        "unexpected FIFO read error: {read_err:?}"
+    );
+
+    // 4. open_temp_file_safely rejects FIFO in both non-append and append modes without blocking
+    args.filemode = None;
+    open_temp_file_safely(&fifo_path, &args, 0, false, &mut cache)
+        .expect_err("non-append temp open must reject FIFO");
+    open_temp_file_safely(&fifo_path, &args, 10, false, &mut cache)
+        .expect_err("append temp open must reject FIFO without blocking");
+}
+
+#[test]
+fn test_error_source_chains_preserved() {
+    use std::error::Error as StdError;
+
+    struct FailingReader;
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing netrc"))
+        }
+    }
+
+    let netrc_err =
+        netrc::Netrc::from_reader(FailingReader).expect_err("failing reader should return Io err");
+    let io_src = netrc_err
+        .source()
+        .expect("ParseError::Io must expose underlying io::Error")
+        .downcast_ref::<std::io::Error>()
+        .expect("source must downcast to std::io::Error");
+    assert_eq!(io_src.kind(), std::io::ErrorKind::NotFound);
+
+    let root = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+    let ca_err = PermanentError::ca_file("ca failed", Some(Box::new(root)));
+    let ca_src = ca_err
+        .source()
+        .expect("PermanentError::CaFileError must preserve source")
+        .downcast_ref::<std::io::Error>()
+        .expect("source must downcast to std::io::Error");
+    assert_eq!(ca_src.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn test_lossless_userinfo_auth_and_filemode_parsing() {
+    let args = make_args();
+    let netrc = netrc::Netrc::parse("machine example.com login a@b password secret\n").unwrap();
+
+    // Invalid UTF-8 percent-encoding in username must fail closed (None) without U+FFFD substitution
+    let bad_auth_url = Url::parse("https://a%FFb@example.com/file.bin").unwrap();
+    assert_eq!(resolve_request_auth(&args, &bad_auth_url, Some(&netrc)), None);
+
+    // Valid UTF-8 percent-encoded username decodes and matches netrc entry
+    let good_auth_url = Url::parse("https://a%40b@example.com/file.bin").unwrap();
+    assert_eq!(
+        resolve_request_auth(&args, &good_auth_url, Some(&netrc)),
+        Some(("a@b", Some("secret")))
+    );
+
+    assert_eq!(parse_filemode("600").unwrap(), 0o600);
+    assert_eq!(parse_filemode("0644").unwrap(), 0o644);
+    assert_eq!(parse_filemode("7777").unwrap(), 0o7777);
+    assert!(parse_filemode("999").is_err());
+    assert!(parse_filemode("10000").is_err());
+    assert!(parse_filemode("").is_err());
+}
+
+#[test]
+fn test_resource_bounds_client_cache_hsts_and_timeouts() {
+    let mut cache = ClientCache::with_capacity(2);
+    cache.insert("k1".to_string(), Client::new());
+    cache.insert("k2".to_string(), Client::new());
+    assert_eq!(cache.len(), 2);
+    cache.insert("k3".to_string(), Client::new());
+    assert_eq!(cache.len(), 2);
+    assert!(!cache.contains_key("k1"), "oldest entry must be evicted");
+    assert!(cache.contains_key("k2"));
+    assert!(cache.contains_key("k3"));
+
+    // Oversized HSTS file is refused without OOM
+    let dir = tempfile::tempdir().unwrap();
+    let big_hsts = dir.path().join("big_hsts");
+    {
+        let f = std::fs::File::create(&big_hsts).unwrap();
+        f.set_len(MAX_HSTS_FILE_BYTES + 1).unwrap();
+    }
+    assert!(load_hsts_db(&big_hsts).is_empty());
+
+    // Symlink HSTS file is refused on Unix
+    #[cfg(unix)]
+    {
+        let real_hsts = dir.path().join("real_hsts");
+        let future = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+        std::fs::write(&real_hsts, format!("example.com {future} 0\n")).unwrap();
+        let link_hsts = dir.path().join("link_hsts");
+        std::os::unix::fs::symlink(&real_hsts, &link_hsts).unwrap();
+        assert!(load_hsts_db(&link_hsts).is_empty());
+    }
+
+    // Window duration overflow and checked_deadline safety
+    assert!(parse_window_duration("99999999999999999s").is_err());
+    assert!(parse_window_duration("999999d").is_err());
+    let now = Instant::now();
+    let deadline = checked_deadline(now, Duration::MAX);
+    assert!(deadline >= now);
+}
+
+#[tokio::test]
+async fn test_write_response_flushes_on_timeout_and_drain_small_body_bounded() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        // Connection 1: send 16 bytes of a 100-byte body, then stall so inactivity timeout fires
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789ABCDEF",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        // Connection 2: chunked response larger than drain_small_body cap
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n",
+                )
+                .await;
+            let chunk = vec![b'x'; 4096];
+            for _ in 0..8 {
+                if sock.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                if sock.write_all(b"\r\n1000\r\n").await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let client = Client::builder().no_proxy().build().unwrap();
+    let resp = client.get(format!("http://127.0.0.1:{port}/stall")).send().await.unwrap();
+
+    let mut args = make_args();
+    args.timeout = 1;
+    let mut dest: Vec<u8> = Vec::new();
+    let err = write_response_to_file(resp, &mut dest, &args, Some(100), 0, "out.bin")
+        .await
+        .expect_err("stalled transfer must time out");
+    assert!(matches!(err.downcast_ref::<ReadTimeout>(), Some(ReadTimeout::Stalled { secs: 1 })));
+    assert_eq!(
+        dest, b"0123456789ABCDEF",
+        "buffered bytes must be flushed to writer before returning ReadTimeout"
+    );
+
+    // Bounded drain_small_body must exit promptly even on oversized chunked stream
+    let resp2 = client.get(format!("http://127.0.0.1:{port}/chunked")).send().await.unwrap();
+    let start = Instant::now();
+    drain_small_body(resp2, 4096, 1).await;
+    assert!(start.elapsed() < Duration::from_secs(2), "drain_small_body must return promptly");
+
+    server.abort();
 }

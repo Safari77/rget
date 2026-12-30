@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![allow(dead_code)]
-
 //! Panic-free, single-pass `.netrc` deserializer implementing the GNU / curl
 //! `.netrc` grammar.
 //!
@@ -20,6 +17,7 @@ use std::{
     io::{self, Read},
     iter::Peekable,
     str::{CharIndices, FromStr},
+    sync::Arc,
 };
 
 /// Default maximum size (4 MiB) permitted when reading a `.netrc` stream via [`Read`].
@@ -41,7 +39,7 @@ pub struct Span {
 }
 
 /// Specific failure modes encountered when deserializing `.netrc` content.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ParseErrorKind {
     /// A double-quoted literal reached EOF before a closing `"`.
     UnterminatedQuote,
@@ -56,10 +54,27 @@ pub enum ParseErrorKind {
     /// Byte input was not valid UTF-8.
     InvalidUtf8,
     /// Underlying reader returned an I/O error.
-    Io { kind: io::ErrorKind, message: String },
+    Io(Arc<io::Error>),
     /// Stream exceeded the configured maximum byte limit.
     InputTooLarge { max_bytes: usize },
 }
+
+impl PartialEq for ParseErrorKind {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::UnterminatedQuote, Self::UnterminatedQuote)
+            | (Self::TrailingEscape, Self::TrailingEscape)
+            | (Self::InvalidUtf8, Self::InvalidUtf8) => true,
+            (Self::UnexpectedCharAfterQuote(a), Self::UnexpectedCharAfterQuote(b)) => a == b,
+            (Self::MissingOperand { keyword: a }, Self::MissingOperand { keyword: b }) => a == b,
+            (Self::Io(a), Self::Io(b)) => a.kind() == b.kind() && a.to_string() == b.to_string(),
+            (Self::InputTooLarge { max_bytes: a }, Self::InputTooLarge { max_bytes: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ParseErrorKind {}
 
 /// Error returned when deserializing a `.netrc` document fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,8 +113,8 @@ impl fmt::Display for ParseError {
             ParseErrorKind::InvalidUtf8 => {
                 write!(f, "input contains invalid UTF-8")
             },
-            ParseErrorKind::Io { message, .. } => {
-                write!(f, "I/O error while reading netrc: {}", message)
+            ParseErrorKind::Io(err) => {
+                write!(f, "I/O error while reading netrc: {}", err)
             },
             ParseErrorKind::InputTooLarge { max_bytes } => {
                 write!(f, "netrc input exceeds maximum allowed size of {} bytes", max_bytes)
@@ -108,7 +123,14 @@ impl fmt::Display for ParseError {
     }
 }
 
-impl Error for ParseError {}
+impl Error for ParseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match &self.kind {
+            ParseErrorKind::Io(err) => Some(err.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 // ============================================================================
 // Domain Model
@@ -133,24 +155,6 @@ impl Credentials {
     #[inline]
     pub fn is_complete(&self) -> bool {
         self.login.is_some() && self.password.is_some()
-    }
-
-    /// Borrows the login string if present.
-    #[inline]
-    pub fn login(&self) -> Option<&str> {
-        self.login.as_deref()
-    }
-
-    /// Borrows the password string if present.
-    #[inline]
-    pub fn password(&self) -> Option<&str> {
-        self.password.as_deref()
-    }
-
-    /// Borrows the account string if present.
-    #[inline]
-    pub fn account(&self) -> Option<&str> {
-        self.account.as_deref()
     }
 }
 
@@ -274,6 +278,13 @@ impl Netrc {
 
     /// Deserializes a `.netrc` document from any [`Read`] stream (such as a `File`
     /// opened via `rustix`), enforcing [`DEFAULT_MAX_INPUT_BYTES`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "library-style parser entry point retained alongside Parser::parse_reader"
+        )
+    )]
     pub fn from_reader<R: Read>(reader: R) -> Result<Self, ParseError> {
         Parser::new().parse_reader(reader)
     }
@@ -285,6 +296,7 @@ impl Netrc {
     }
 
     /// Returns all parsed `macdef` macro definitions in file order.
+    #[cfg(test)]
     #[inline]
     pub fn macros(&self) -> &[Macro] {
         &self.macros
@@ -415,6 +427,7 @@ impl Parser {
     }
 
     /// Creates a parser from explicit [`ParseOptions`].
+    #[expect(dead_code, reason = "library-style constructor for custom ParseOptions")]
     #[inline]
     pub fn with_options(options: ParseOptions) -> Self {
         Self { options }
@@ -429,6 +442,7 @@ impl Parser {
 
     /// Configures whether `LKEY` tokens following a completed entry (`login` + `password`)
     /// are ignored.
+    #[expect(dead_code, reason = "library-style builder option for strict LKEY handling")]
     #[inline]
     pub fn ignore_lkeys_after_complete(mut self, ignore: bool) -> Self {
         self.options.ignore_lkeys_after_complete = ignore;
@@ -436,6 +450,7 @@ impl Parser {
     }
 
     /// Sets the maximum input size in bytes allowed when reading from a [`Read`] stream.
+    #[cfg(test)]
     #[inline]
     pub fn max_input_bytes(mut self, max_bytes: usize) -> Self {
         self.options.max_input_bytes = max_bytes;
@@ -459,18 +474,16 @@ impl Parser {
 
         let mut buf = Vec::new();
         let mut limited = reader.take(limit_u64);
-        limited.read_to_end(&mut buf).map_err(|err| ParseError {
-            kind: ParseErrorKind::Io { kind: err.kind(), message: err.to_string() },
-            span: None,
-        })?;
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|err| ParseError { kind: ParseErrorKind::Io(Arc::new(err)), span: None })?;
 
         // Probe 1 byte past `limit_u64` without risking `max_input_bytes + 1` overflow.
         let mut rest = limited.into_inner();
         let mut probe = [0u8; 1];
-        let extra = rest.read(&mut probe).map_err(|err| ParseError {
-            kind: ParseErrorKind::Io { kind: err.kind(), message: err.to_string() },
-            span: None,
-        })?;
+        let extra = rest
+            .read(&mut probe)
+            .map_err(|err| ParseError { kind: ParseErrorKind::Io(Arc::new(err)), span: None })?;
 
         if extra > 0 {
             return Err(ParseError {
@@ -588,7 +601,6 @@ impl Parser {
                     if !(self.options.ignore_lkeys_after_complete && creds.is_complete()) {
                         creds.account = Some(val_token.value);
                     }
-                    continue;
                 }
             }
 

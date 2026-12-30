@@ -21,9 +21,10 @@ fn main() {
 
     // 2. Build embedded Public Suffix List FST
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
-    let psl_path = env::var("PSL_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| Path::new(&manifest_dir).join("assets/public_suffix_list.dat"));
+    let psl_path = env::var("PSL_PATH").map_or_else(
+        |_| Path::new(&manifest_dir).join("assets/public_suffix_list.dat"),
+        PathBuf::from,
+    );
 
     println!("cargo:rerun-if-env-changed=PSL_PATH");
     println!("cargo:rerun-if-changed={}", psl_path.display());

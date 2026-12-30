@@ -7,6 +7,7 @@ fn make_test_args() -> Args {
         urls: vec!["http://example.com".to_string()],
         output: None,
         output_dir: None,
+        allow_http: false,
         insecure: false,
         no_proxy: false,
         max_redirects: MAX_REDIRECTS,
@@ -29,6 +30,7 @@ fn make_test_args() -> Args {
         timeout: 30,
         keep_temp: false,
         debug: false,
+        debug_secrets: false,
         content_on_error: false,
         header: vec![],
         input_file: None,
@@ -246,7 +248,7 @@ mod hsts_tests {
         assert!(upgraded);
         assert_eq!(url.scheme(), "https");
         assert_eq!(url.as_str(), "https://example.com/archive.zip");
-        assert!(validate_url(&url, args.insecure).is_ok());
+        assert!(validate_url(&url, args.allow_http, args.debug_secrets).is_ok());
     }
 
     #[test]
@@ -290,7 +292,7 @@ mod hsts_tests {
         assert!(!upgraded);
         assert_eq!(url.scheme(), "http");
 
-        let err = validate_url(&url, args.insecure).unwrap_err();
+        let err = validate_url(&url, args.allow_http, args.debug_secrets).unwrap_err();
         match err.downcast_ref::<PermanentError>() {
             Some(PermanentError::InsecureUrl(u)) => {
                 assert_eq!(u, "http://example.com/archive.zip");

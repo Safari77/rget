@@ -380,7 +380,7 @@ fn test_json_filtering_and_all_sentinels_dropped() {
             size: Some(200),
         },
         JsonDownloadEntry {
-            url: "".to_string(), // sentinel dropped
+            url: String::new(), // sentinel dropped
             name: Some("null_url.tar.gz".to_string()),
             hash: None,
             size: None,
@@ -420,6 +420,7 @@ fn test_json_argument_validation_scenarios() {
         urls: vec!["https://example.com/data.json".to_string()],
         output: None,
         output_dir: None,
+        allow_http: false,
         insecure: false,
         no_proxy: false,
         max_redirects: MAX_REDIRECTS,
@@ -436,6 +437,7 @@ fn test_json_argument_validation_scenarios() {
         quiet: true,
         verbose: false,
         debug: false,
+        debug_secrets: false,
         max_size: None,
         no_private_ips: false,
         timeout: 300,
